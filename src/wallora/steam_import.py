@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,6 +71,10 @@ MOVIE_MP4_SMALL_RE = re.compile(
 )
 ITEM_IMAGE_ACTION_RE = re.compile(
     r"https?://[^\s\"']+/images/items/(\d+)/([a-f0-9]+)\.(jpg|jpeg|png|webp)",
+    re.IGNORECASE,
+)
+ITEM_REL_RE = re.compile(
+    r"items/(\d+)/([a-f0-9]+)\.(webm|mp4|jpg|jpeg|png|webp)",
     re.IGNORECASE,
 )
 
@@ -569,6 +574,118 @@ def read_steam_community_cookies() -> dict[str, str]:
     return cookies
 
 
+def _steam_web_access_token() -> str:
+    """JWT z steamLoginSecure (steamId||token) — działa jako access_token Web API."""
+    token = read_steam_community_cookies().get("steamLoginSecure") or ""
+    if "||" in token:
+        return token.split("||", 1)[1]
+    return ""
+
+
+def _spec_from_rel(
+    rel: str,
+    *,
+    name: str,
+    source: str,
+    slot: str,
+    equipped: bool = False,
+) -> dict | None:
+    m = ITEM_REL_RE.search(str(rel or ""))
+    if not m:
+        return None
+    appid, h, ext = m.group(1), m.group(2).lower(), m.group(3).lower()
+    if ext == "jpeg":
+        ext = "jpg"
+    return {
+        "appid": appid,
+        "hash": h,
+        "url": f"{CDN_BASES[0]}/{appid}/{h}.{ext}",
+        "ext": ext,
+        "source_file": None,
+        "body_size": 0,
+        "name": name,
+        "source": source,
+        "slot": slot,
+        "equipped": equipped,
+    }
+
+
+def discover_from_owned_profile_items(
+    *,
+    timeout: float = 25.0,
+) -> dict[str, dict]:
+    """Wszystkie posiadane tła profilu (w tym animowane) przez GetProfileItemsOwned.
+
+    Ekwipunek Steam (753/6) ma często tylko JPG „View Full Size”, bez ``movie_webm``.
+    To API z tokenem z klienta Steam zwraca pełne webm/mp4.
+    """
+    found: dict[str, dict] = {}
+    token = _steam_web_access_token()
+    if not token:
+        return found
+    url = (
+        "https://api.steampowered.com/IPlayerService/GetProfileItemsOwned/v1/"
+        f"?access_token={urllib.parse.quote(token)}"
+    )
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Wallora/0.2 (Steam owned profile items)",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except (
+        urllib.error.URLError,
+        urllib.error.HTTPError,
+        TimeoutError,
+        OSError,
+        ValueError,
+        json.JSONDecodeError,
+    ):
+        return found
+    response = data.get("response") if isinstance(data, dict) else None
+    if not isinstance(response, dict):
+        return found
+
+    slots = (
+        ("profile_backgrounds", "profile_background"),
+        ("mini_profile_backgrounds", "mini_profile_background"),
+    )
+    for field, slot in slots:
+        items = response.get(field) or []
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("item_title") or item.get("name") or "")
+            video = None
+            for key in ("movie_webm", "movie_mp4"):
+                video = _spec_from_rel(
+                    item.get(key) or "",
+                    name=name,
+                    source="owned",
+                    slot=slot,
+                )
+                if video:
+                    break
+            if video:
+                found[_item_key(video["appid"], video["hash"])] = video
+                continue
+            still = _spec_from_rel(
+                item.get("image_large") or item.get("image_small") or "",
+                name=name,
+                source="owned",
+                slot=slot,
+            )
+            if still:
+                found[_item_key(still["appid"], still["hash"])] = still
+    return found
+
+
 def discover_from_inventory(
     steamids: Optional[Iterable[str]] = None,
     *,
@@ -596,7 +713,7 @@ def discover_from_inventory(
 
     for sid in ids:
         start = ""
-        for _page in range(8):
+        for _page in range(40):
             url = (
                 f"https://steamcommunity.com/inventory/{sid}/753/6"
                 f"?l=english&count=2000"
@@ -1174,16 +1291,21 @@ def import_steam_profile_wallpapers(
         for i in discover_equipped_items(include_history=True).values()
     }
 
-    # 2) Owned inventory (static + animated), using Steam client cookies
+    # 2) Owned profile items — GetProfileItemsOwned has movie_webm;
+    #    community inventory (753/6) often only has the still "View Full Size" JPG.
     if include_inventory:
-        log("Ekwipunek Steam (tła profilu)…")
+        log("Posiadane tła profilu Steam…")
+        owned = discover_from_owned_profile_items()
         inv = discover_from_inventory()
-        inv = {k: v for k, v in inv.items() if k not in seen_keys}
-        result.discovered += len(inv)
-        log(f"Ekwipunek: {len(inv)} teł")
-        if inv:
+        merged = dict(inv)
+        merged.update(owned)
+        extra = {k: v for k, v in merged.items() if k not in seen_keys}
+        result.discovered += len(extra)
+        videos = sum(1 for v in extra.values() if str(v.get("ext") or "").lower() in {"webm", "mp4"})
+        log(f"Posiadane: {len(extra)} teł (w tym {videos} animowanych)")
+        if extra:
             _import_item_list(
-                inv,
+                extra,
                 dest,
                 result,
                 high_only=False,
@@ -1192,9 +1314,9 @@ def import_steam_profile_wallpapers(
                 log=log,
                 equipped_mode=True,
             )
-            seen_keys.update(inv)
+            seen_keys.update(extra)
         else:
-            log("Brak teł w ekwipunku (zaloguj się w kliencie Steam).")
+            log("Brak teł w ekwipunku (uruchom Steam i zaloguj się).")
 
     # 3) Cache / CDN scan (Point Shop previews → HD when available)
     if include_cache:

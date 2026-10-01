@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.20 — animowana tapeta wraca po restarcie (Flatpak)
+
+### Naprawione
+- Autostart i usługa `wallora-restore-animated` lądowały w piaskownicy (`~/.var/app/org.wallora.Wallora/config`), a GNOME i `systemctl --user` czytają tylko `~/.config`. Po restarcie nic nie odpalało odtwarzacza. Teraz pliki idą na hosta, stare kopie z sandboxa są usuwane, a restore ponownie zapisuje autostart gdy tapeta już działa
+
+## 0.2.19 — tapeta nie jest oknem w podglądzie GNOME
+
+### Naprawione
+- Druga instancja Flatpaka nie zabijała starego mpv (inny PID namespace), a przypinanie wracało po **pierwszym** oknie. Nowa tapeta zostawała zwykłym oknem `wallora-desktop-wallpaper` w Super/podglądzie. Teraz zabijane są wszystkie odtwarzacze (także przez `flatpak-spawn --host`), przypinane są **wszystkie** okna, a Mutter dostaje `_NET_WM_STATE` ClientMessage (`SKIP_TASKBAR` / `SKIP_PAGER` / `BELOW`)
+
+## 0.2.18 — MP4 na GNOME (nie tylko WebM)
+
+### Naprawione
+- H.264 MP4 na GNOME Wayland z `--vo=gpu --hwdec=auto` (NVIDIA) często rysowało **jedną klatkę**. WebM/VP9 działało. Na GNOME mpv używa `--vo=x11 --hwdec=no`, żeby obraz się faktycznie odświeżał
+
+## 0.2.17 — animowane tapety znowu na warstwie pulpitu
+
+### Naprawione
+- 0.2.16 zmieniało okno mpv na zwykłe (NORMAL + maximize). Na GNOME odtwarzacz stawał się zombie i **przestały działać też te tapety, które wcześniej szły**. Z powrotem `_NET_WM_WINDOW_TYPE_DESKTOP`
+- Przypinanie warstwy trwa, dopóki odtwarzacz żyje (nie tylko 90 s)
+
+## 0.2.16 — wideo na GNOME nie chowa się pod plakatem
+
+### Naprawione
+- Próba ułożenia wideo nad plakatem Muttera (cofnięte w 0.2.17 — psuło odtwarzacz)
+
+## 0.2.15 — wszystkie posiadane tła profilu Steam (wideo)
+
+### Naprawione
+- Import ze Steam brał z ekwipunku tylko JPG „View Full Size”. Animowane tła (``movie_webm``) są w API `GetProfileItemsOwned` — Wallora ich nie widziała, więc w bibliotece były same klatki, bez wideo
+- Po imporcie filtr skakał na „Animowane”, więc statyczne tła znikały z siatki
+
+## 0.2.14 — tapety na GNOME 50 / Flatpak
+
+### Naprawione
+- **Statyczna tapeta w ogóle nie trafiała na pulpit.** GNOME Platform 50 w Flatpaku używa `GKeyfileSettingsBackend`, więc `gsettings` zapisywał tylko `~/.var/app/.../settings/keyfile`. Aplikacja zgłaszała sukces, a GNOME nadal miało starą tapetę. Teraz ustawienie idzie przez `flatpak-spawn --host gsettings`, z portalem Wallpaper jako zapasem; plik dostaje unikalną nazwę, żeby Mutter przeładował obraz
+- Flatpakowy mpv jest budowany **bez Lua**, więc `--no-osc` to nieznana opcja i **mpv wychodzi od razu**. Wallora i tak zgłaszała „ustawiono tapetę”, a na pulpicie zostawała tylko klatka plakatu
+- Nieznane flagi mpv są teraz odrzucane; po starcie sprawdzane jest, czy odtwarzacz żyje; log w `mpv.log`
+- Na NVIDIA nie wymuszamy `gpu-context=x11egl` (działa Vulkan)
+
 ## 0.2.13 — Plasma: tapeta obraz i wideo bez mpv za panelem
 
 ### Nowe

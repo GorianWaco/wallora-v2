@@ -53,6 +53,47 @@
     <category>GTK</category>
   </categories>
   <releases>
+    <release version="0.2.20" date="2026-09-20">
+      <description>
+        <p>Fix restore after reboot for the Flatpak build: autostart and the user systemd unit were written inside the sandbox, so GNOME never launched the player. They now go to the real ~/.config.</p>
+        <p xml:lang="pl">Naprawa przywracania po restarcie w Flatpaku: autostart i usługa systemd lądowały w piaskownicy, więc GNOME nie odpalało odtwarzacza. Teraz idą do prawdziwego ~/.config.</p>
+      </description>
+    </release>
+    <release version="0.2.19" date="2026-09-20">
+      <description>
+        <p>Live wallpaper no longer appears as a normal window in the GNOME overview. Leftover mpv from another Flatpak instance is killed, every wallpaper window is pinned as TYPE_DESKTOP, and skip-taskbar is sent as a real EWMH ClientMessage.</p>
+        <p xml:lang="pl">Animowana tapeta nie pokazuje się już jako zwykłe okno w podglądzie GNOME. Stary mpv z innej instancji Flatpaka jest zabijany, wszystkie okna tapety są warstwą pulpitu, a skip-taskbar idzie jako ClientMessage EWMH.</p>
+      </description>
+    </release>
+    <release version="0.2.18" date="2026-09-20">
+      <description>
+        <p>Fix H.264 MP4 live wallpapers on GNOME/NVIDIA: they froze on one frame while WebM still moved. mpv now uses the X11 output on GNOME.</p>
+        <p xml:lang="pl">Naprawa animowanych MP4 (H.264) na GNOME/NVIDIA: zostawała jedna klatka, WebM się ruszało. Na GNOME mpv rysuje przez X11.</p>
+      </description>
+    </release>
+    <release version="0.2.17" date="2026-09-20">
+      <description>
+        <p>Revert 0.2.16 window stacking that killed mpv on GNOME. Animated wallpapers use the desktop layer again.</p>
+        <p xml:lang="pl">Cofnięcie warstw z 0.2.16, które zabijały mpv na GNOME. Animowane tapety znowu są warstwą pulpitu.</p>
+      </description>
+    </release>
+    <release version="0.2.16" date="2026-09-20">
+      <description>
+        <p>Attempted GNOME stacking change (reverted in 0.2.17).</p>
+      </description>
+    </release>
+    <release version="0.2.15" date="2026-09-19">
+      <description>
+        <p>Import all owned Steam profile backgrounds including animated movie_webm files, not just still JPG previews from inventory.</p>
+        <p xml:lang="pl">Import wszystkich posiadanych teł profilu Steam, w tym animowanych movie_webm, nie tylko statycznych JPG z ekwipunku.</p>
+      </description>
+    </release>
+    <release version="0.2.14" date="2026-09-19">
+      <description>
+        <p>Fix applying wallpapers on GNOME 50 Flatpak: gsettings wrote a sandbox keyfile instead of the real desktop. Also fix animated wallpaper: Flatpak mpv is built without Lua, so --no-osc was a fatal unknown option and the player exited immediately while the app still reported success.</p>
+        <p xml:lang="pl">Naprawa ustawiania tapet w Flatpaku na GNOME 50: gsettings zapisywał sandbox zamiast prawdziwego pulpitu. Dodatkowo naprawa animacji: mpv bez Lua odrzucał --no-osc i wychodził od razu, a aplikacja i tak zgłaszała sukces.</p>
+      </description>
+    </release>
     <release version="0.2.13" date="2026-09-13">
       <description>
         <p>KDE Plasma: native image and video wallpaper plugins instead of mpv behind the panel.</p>

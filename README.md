@@ -97,6 +97,9 @@ Od **0.2.6** przy ustawieniu animacji tworzony jest autostart:
 `~/.config/autostart/org.wallora.Wallora.animated.desktop`  
 oraz usługa użytkownika `wallora-restore-animated.service`.
 
+W Flatpaku te pliki muszą trafić do prawdziwego `~/.config` (nie
+`~/.var/app/org.wallora.Wallora/config` — GNOME tego nie czyta).
+
 Na GNOME 49/50 sam plik `.desktop` z `X-GNOME-Autostart-Phase` jest pomijany —
 dlatego restore idzie też przez systemd (`WantedBy=graphical-session.target`).
 Restore importuje `DISPLAY`/`WAYLAND_DISPLAY` z sesji, czeka aż GNOME/XWayland

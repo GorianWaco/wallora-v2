@@ -18,7 +18,8 @@ finish-args:
   - --device=dri
   # Wallpaper folders, Steam cache, autostart, systemd --user units
   - --filesystem=home
-  # gsettings must write host dconf (GNOME wallpaper keys)
+  # Host dconf (unused on GNOME 50 runtime: GSettings is keyfile in-sandbox).
+  # WallpaperSetter uses flatpak-spawn --host gsettings instead.
   - --filesystem=xdg-run/dconf
   - --filesystem=xdg-config/dconf:ro
   - --talk-name=ca.desrt.dconf

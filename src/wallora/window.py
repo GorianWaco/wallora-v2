@@ -749,8 +749,8 @@ class WalloraWindow(Adw.ApplicationWindow):
                             f"pomiń {result.skipped}, podglądy −{result.filtered_low_quality})"
                         )
                         self._show_toast(msg)
-                        if result.imported and hasattr(self, "filter_animated"):
-                            self.filter_animated.set_active(True)
+                        if result.imported and hasattr(self, "filter_all"):
+                            self.filter_all.set_active(True)
                     elif result.filtered_low_quality and not result.imported:
                         self._show_toast(
                             "Steam: tylko podglądy 300×168 w cache. "

@@ -72,6 +72,23 @@ CACHE_DIR = Path(GLib.get_user_cache_dir()) / "wallora"
 THUMB_DIR = CACHE_DIR / "thumbnails"
 
 
+def _in_flatpak() -> bool:
+    return Path("/.flatpak-info").exists() or bool(os.environ.get("FLATPAK_ID"))
+
+
+def _host_user_config_dir() -> Path:
+    """Config dir that GNOME autostart and systemd --user actually read.
+
+    Inside Flatpak, GLib.get_user_config_dir() is
+    ~/.var/app/<id>/config. Writing login files there is a no-op after reboot:
+    GNOME never scans the sandbox, and host ``systemctl --user`` never sees
+    the unit. HOME stays the real home when the app has ``--filesystem=home``.
+    """
+    if _in_flatpak():
+        return Path.home() / ".config"
+    return Path(GLib.get_user_config_dir())
+
+
 class Config:
     def __init__(self):
         self.data: dict[str, Any] = DEFAULT_CONFIG.copy()
@@ -169,9 +186,33 @@ class Config:
     # --- Autostart helpers ---
 
     def _autostart_dir(self) -> Path:
-        autostart_dir = Path(GLib.get_user_config_dir()) / "autostart"
+        autostart_dir = _host_user_config_dir() / "autostart"
         autostart_dir.mkdir(parents=True, exist_ok=True)
         return autostart_dir
+
+    @staticmethod
+    def _unlink_sandbox_login_files() -> None:
+        """Drop leftover autostart/unit files from the Flatpak config dir."""
+        if not _in_flatpak():
+            return
+        sand = Path(GLib.get_user_config_dir())
+        host = _host_user_config_dir()
+        try:
+            if sand.resolve() == host.resolve():
+                return
+        except OSError:
+            pass
+        for rel in (
+            "autostart/org.wallora.Wallora.animated.desktop",
+            "autostart/org.wallora.Wallora.random.desktop",
+            "systemd/user/wallora-restore-animated.service",
+        ):
+            path = sand / rel
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
 
     def _get_autostart_desktop_path(self) -> Path:
         return self._autostart_dir() / "org.wallora.Wallora.random.desktop"
@@ -218,6 +259,7 @@ Hidden=false
 
         try:
             desktop_path.write_text(content, encoding="utf-8")
+            self._unlink_sandbox_login_files()
             self.set("random_on_login", True)
             return True
         except Exception as e:
@@ -230,6 +272,7 @@ Hidden=false
         try:
             if desktop_path.exists():
                 desktop_path.unlink()
+            self._unlink_sandbox_login_files()
             self.set("random_on_login", False)
             return True
         except Exception as e:
@@ -240,7 +283,7 @@ Hidden=false
         return self.get("random_on_login", False) and self._get_autostart_desktop_path().exists()
 
     def _animated_systemd_unit_path(self) -> Path:
-        unit_dir = Path(GLib.get_user_config_dir()) / "systemd" / "user"
+        unit_dir = _host_user_config_dir() / "systemd" / "user"
         unit_dir.mkdir(parents=True, exist_ok=True)
         return unit_dir / "wallora-restore-animated.service"
 
@@ -249,19 +292,25 @@ Hidden=false
         import subprocess
 
         cmd = ["systemctl", "--user", *args]
-        if os.path.exists("/.flatpak-info") or os.environ.get("FLATPAK_ID"):
+        if _in_flatpak():
             spawn = shutil.which("flatpak-spawn")
             if spawn:
                 cmd = [spawn, "--host", "systemctl", "--user", *args]
         try:
             rc = subprocess.run(
                 cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 timeout=8,
+                text=True,
             )
+            if rc.returncode != 0 and args and args[0] not in ("is-enabled",):
+                err = (rc.stderr or rc.stdout or "").strip()
+                if err:
+                    print(f"systemctl --user {' '.join(args)} failed: {err}")
             return rc.returncode == 0
-        except Exception:
+        except Exception as e:
+            print(f"systemctl --user {' '.join(args)} error: {e}")
             return False
 
     def _install_animated_systemd_unit(self) -> bool:
@@ -327,6 +376,7 @@ Hidden=false
 
         try:
             desktop_path.write_text(content, encoding="utf-8")
+            self._unlink_sandbox_login_files()
             self._install_animated_systemd_unit()
             return True
         except Exception as e:
@@ -343,6 +393,7 @@ Hidden=false
         except Exception as e:
             print("Failed to remove animated autostart:", e)
             ok = False
+        self._unlink_sandbox_login_files()
         if not self._remove_animated_systemd_unit():
             ok = False
         return ok

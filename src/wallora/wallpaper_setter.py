@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -12,21 +13,59 @@ from gi.repository import GLib
 from wallora.utils import get_primary_monitor_geometry
 
 
+def _in_flatpak() -> bool:
+    return Path("/.flatpak-info").exists() or bool(os.environ.get("FLATPAK_ID"))
+
+
+def _host_cmd(cmd: list[str]) -> list[str]:
+    """Run *cmd* in the user session, not the Flatpak sandbox.
+
+    GNOME Platform 50 defaults GSettings to GKeyfileSettingsBackend, so
+    `gsettings set org.gnome.desktop.background ...` only writes
+    ~/.var/app/.../glib-2.0/settings/keyfile. The real desktop never
+    changes, but the command still exits 0 — Wallora used to toast success.
+    """
+    if _in_flatpak():
+        spawn = shutil.which("flatpak-spawn")
+        if spawn:
+            return [spawn, "--host", *cmd]
+    return cmd
+
+
 def _run(cmd: list[str]) -> bool:
     """Run command, return success."""
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
         return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return False
 
 
 def _run_get_output(cmd: list[str]) -> Optional[str]:
     try:
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=20)
         return out.strip()
     except Exception:
         return None
+
+
+def _unquote_gsettings(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
+def _wallpaper_log(msg: str) -> None:
+    try:
+        path = Path(GLib.get_user_cache_dir()) / "wallora" / "wallpaper.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 
 class WallpaperSetter:
@@ -79,15 +118,11 @@ class WallpaperSetter:
         success = False
         backend = self.get_backend_name()
 
-        # Copy to a stable location that DE can always access (important for Flatpak)
+        # Copy to a host-visible cache path. GNOME keys off the URI, so the
+        # filename must change on every apply or Mutter keeps the old pixels.
         stable_path = self._get_stable_path(image_path)
-        try:
-            if str(stable_path) != str(image_path):
-                shutil.copy2(image_path, stable_path)
-        except Exception:
-            stable_path = image_path
-
         self._last_set_path = stable_path
+        _wallpaper_log(f"set start backend={backend} src={image_path} dest={stable_path} flatpak={_in_flatpak()}")
 
         # Static wallpaper must win over live video/GIF (and clear restore-on-login).
         # Stop *before* DE keys so the new image is visible immediately on GNOME.
@@ -130,6 +165,7 @@ class WallpaperSetter:
             # Some GNOME-like tools watch this key. Do not touch it on Plasma.
             self._notify_gnome_compatible(stable_path)
 
+        _wallpaper_log(f"set done ok={success} dest={stable_path}")
         return success
 
     def _stop_animated_if_running(self):
@@ -141,29 +177,154 @@ class WallpaperSetter:
             pass
 
     def _get_stable_path(self, src: Path) -> Path:
-        """Return a path outside flatpak sandbox if possible."""
-        # Prefer XDG cache or Pictures so host DE sees it
+        """Host-readable copy plus a unique URI so GNOME reloads the image."""
         cache = Path(GLib.get_user_cache_dir()) / "wallora"
         cache.mkdir(parents=True, exist_ok=True)
-        target = cache / "active_wallpaper.jpg"
-        return target
+        suffix = src.suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".jxl", ".bmp"}:
+            suffix = ".jpg"
+        if suffix == ".jpeg":
+            suffix = ".jpg"
+        stable = cache / f"active_wallpaper{suffix}"
+        try:
+            if src.resolve() != stable.resolve():
+                shutil.copy2(src, stable)
+        except Exception:
+            stable = src
+            suffix = src.suffix.lower() or ".jpg"
+
+        unique = cache / f"applied_{time.time_ns()}{suffix}"
+        try:
+            shutil.copy2(stable if stable.exists() else src, unique)
+        except Exception:
+            return stable
+        self._prune_applied(cache, keep=4)
+        return unique
+
+    @staticmethod
+    def _prune_applied(cache: Path, keep: int = 4) -> None:
+        old = sorted(cache.glob("applied_*"), key=lambda p: p.stat().st_mtime)
+        for path in old[:-keep]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     # --- Backend implementations ---
+
+    def _gsettings_set(self, schema: str, key: str, value: str) -> bool:
+        return _run(_host_cmd(["gsettings", "set", schema, key, value]))
+
+    def _gsettings_get(self, schema: str, key: str) -> Optional[str]:
+        return _unquote_gsettings(
+            _run_get_output(_host_cmd(["gsettings", "get", schema, key]))
+        )
+
+    def _gnome_uri_is_ours(self, path: Path) -> bool:
+        want = path.as_uri()
+        got = self._gsettings_get("org.gnome.desktop.background", "picture-uri")
+        dark = self._gsettings_get("org.gnome.desktop.background", "picture-uri-dark")
+        return got == want or dark == want
 
     def _set_gnome(self, path: Path, scaling: str) -> bool:
         uri = path.as_uri()
         options = self._gnome_picture_options(scaling)
 
-        cmds = [
-            ["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri],
-            ["gsettings", "set", "org.gnome.desktop.background", "picture-uri-dark", uri],
-            ["gsettings", "set", "org.gnome.desktop.background", "picture-options", options],
-        ]
-        # Cinnamon uses slightly different keys sometimes
+        ok = all(
+            [
+                self._gsettings_set("org.gnome.desktop.background", "picture-uri", uri),
+                self._gsettings_set("org.gnome.desktop.background", "picture-uri-dark", uri),
+                self._gsettings_set("org.gnome.desktop.background", "picture-options", options),
+            ]
+        )
         if "cinnamon" in self.desktop:
-            cmds.append(["gsettings", "set", "org.cinnamon.desktop.background", "picture-options", options])
+            self._gsettings_set("org.cinnamon.desktop.background", "picture-options", options)
 
-        ok = all(_run(c) for c in cmds)
+        if ok and self._gnome_uri_is_ours(path):
+            _wallpaper_log(f"gnome gsettings ok uri={uri}")
+            return True
+
+        if self._set_via_wallpaper_portal(path):
+            _wallpaper_log(f"gnome portal ok path={path}")
+            return True
+
+        if ok:
+            # Host gsettings claimed success but the session key does not match.
+            _wallpaper_log(f"gnome gsettings mismatch want={uri} got={self._gsettings_get('org.gnome.desktop.background', 'picture-uri')}")
+            return False
+        _wallpaper_log("gnome gsettings+portal failed")
+        return False
+
+    def _set_via_wallpaper_portal(self, path: Path) -> bool:
+        """xdg-desktop-portal Wallpaper (SetWallpaperFile). Fallback for Flatpak."""
+        try:
+            from gi.repository import Gio
+        except Exception as exc:
+            _wallpaper_log(f"portal import failed: {exc}")
+            return False
+        if not path.exists():
+            return False
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            fd_list = Gio.UnixFDList.new()
+            with path.open("rb") as fh:
+                fd_list.append(fh.fileno())
+                options = {
+                    "show-preview": GLib.Variant("b", False),
+                    "set-on": GLib.Variant("s", "background"),
+                }
+                result = bus.call_with_unix_fd_list_sync(
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.Wallpaper",
+                    "SetWallpaperFile",
+                    GLib.Variant("(sha{sv})", ("", 0, options)),
+                    GLib.VariantType.new("(o)"),
+                    Gio.DBusCallFlags.NONE,
+                    25000,
+                    fd_list,
+                    None,
+                )
+            variant = result[0] if isinstance(result, tuple) else result
+            handle = variant.unpack()[0]
+        except Exception as exc:
+            _wallpaper_log(f"portal call failed: {exc}")
+            return False
+
+        status = {"code": None}
+
+        def on_response(connection, sender, object_path, interface, signal, params):
+            status["code"] = int(params[0])
+            return
+
+        try:
+            sub = bus.signal_subscribe(
+                None,
+                "org.freedesktop.portal.Request",
+                "Response",
+                handle,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                on_response,
+            )
+        except Exception as exc:
+            _wallpaper_log(f"portal subscribe failed: {exc}")
+            return False
+
+        ctx = GLib.MainContext.default()
+        deadline = time.time() + 25
+        try:
+            while status["code"] is None and time.time() < deadline:
+                if not ctx.iteration(False):
+                    time.sleep(0.05)
+        finally:
+            try:
+                bus.signal_unsubscribe(sub)
+            except Exception:
+                pass
+
+        ok = status["code"] == 0
+        _wallpaper_log(f"portal response={status['code']}")
         return ok
 
     def _set_kde(self, path: Path, scaling: str = "fill") -> bool:
@@ -246,15 +407,21 @@ class WallpaperSetter:
         """Works for many GNOME-like environments."""
         uri = path.as_uri()
         options = self._gnome_picture_options(scaling)
-        ok1 = _run(["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri])
-        _run(["gsettings", "set", "org.gnome.desktop.background", "picture-uri-dark", uri])
-        ok2 = _run(["gsettings", "set", "org.gnome.desktop.background", "picture-options", options])
-        return ok1 or ok2
+        ok1 = self._gsettings_set("org.gnome.desktop.background", "picture-uri", uri)
+        self._gsettings_set("org.gnome.desktop.background", "picture-uri-dark", uri)
+        ok2 = self._gsettings_set("org.gnome.desktop.background", "picture-options", options)
+        if ok1 or ok2:
+            if self._gnome_uri_is_ours(path):
+                return True
+            return self._set_via_wallpaper_portal(path)
+        return self._set_via_wallpaper_portal(path)
 
     def _notify_gnome_compatible(self, path: Path):
         """Some tools watch this key."""
+        if "gnome" in self.desktop or "unity" in self.desktop or "cinnamon" in self.desktop:
+            return
         uri = path.as_uri()
-        _run(["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri])
+        self._gsettings_set("org.gnome.desktop.background", "picture-uri", uri)
 
     def _gnome_picture_options(self, scaling: str) -> str:
         scaling = scaling.lower()
@@ -276,13 +443,10 @@ class WallpaperSetter:
         """Best effort detection of current wallpaper."""
         # GNOME
         if "gnome" in self.desktop or "cinnamon" in self.desktop:
-            uri = _run_get_output(
-                ["gsettings", "get", "org.gnome.desktop.background", "picture-uri"]
-            ) or _run_get_output(
-                ["gsettings", "get", "org.cinnamon.desktop.background", "picture-uri"]
-            )
+            uri = self._gsettings_get("org.gnome.desktop.background", "picture-uri")
+            if not uri and "cinnamon" in self.desktop:
+                uri = self._gsettings_get("org.cinnamon.desktop.background", "picture-uri")
             if uri:
-                uri = uri.strip("'\"")
                 if uri.startswith("file://"):
                     return Path(uri[7:])
                 return Path(uri)

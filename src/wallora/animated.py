@@ -55,6 +55,81 @@ def _run(cmd: list[str], **kwargs) -> bool:
         return False
 
 
+def _in_flatpak() -> bool:
+    return Path("/.flatpak-info").exists() or bool(os.environ.get("FLATPAK_ID"))
+
+
+def _line_is_wallpaper_proc(line: str) -> bool:
+    """True for Wallora live-wallpaper helpers — never the GTK GUI."""
+    if MPV_DESKTOP_TITLE in line or "wallora-animated-wallpaper" in line:
+        return True
+    if "wallora.animated_player" in line or "animated_player.py" in line:
+        return True
+    if PIN_MARKER in line and "wallora.animated" in line:
+        return True
+    if "mpvpaper" in line:
+        return True
+    return False
+
+
+_MPV_OPTIONS: Optional[set[str]] = None
+
+
+def _mpv_option_names() -> set[str]:
+    """Options supported by the mpv binary we will exec (cached)."""
+    global _MPV_OPTIONS
+    if _MPV_OPTIONS is not None:
+        return _MPV_OPTIONS
+    names: set[str] = set()
+    mpv = shutil.which("mpv")
+    if not mpv:
+        _MPV_OPTIONS = names
+        return names
+    try:
+        out = subprocess.check_output(
+            [mpv, "--list-options"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+    except Exception:
+        _MPV_OPTIONS = names
+        return names
+    for line in out.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("--"):
+            continue
+        name = stripped[2:].split()[0]
+        names.add(name)
+        if name.startswith("no-"):
+            names.add(name[3:])
+        else:
+            names.add("no-" + name)
+    _MPV_OPTIONS = names
+    return names
+
+
+def _mpv_argv_supported(args: list[str]) -> list[str]:
+    """Drop flags this mpv build does not know — unknown options are fatal.
+
+    Flatpak mpv is built with ``-Dlua=disabled``, so ``--no-osc`` is not a
+    valid option and mpv exits immediately. Wallora used to treat Popen
+    success as a working wallpaper.
+    """
+    known = _mpv_option_names()
+    if not known:
+        return args
+    kept: list[str] = []
+    for arg in args:
+        if arg.startswith("--"):
+            opt = arg[2:].split("=", 1)[0]
+            if opt not in known:
+                print(f"mpv: dropping unsupported option --{opt}", file=sys.stderr)
+                continue
+        kept.append(arg)
+    return kept
+
+
 def extract_poster_frame(video_path: Path, dest: Path | None = None) -> Optional[Path]:
     """Grab a mid/early frame from video for static wallpaper / thumbnail."""
     if dest is None:
@@ -280,14 +355,19 @@ class AnimatedWallpaperManager:
         # enough — the window must exist on THIS display.
         visible = self._player_visible_on_display()
         if visible:
-            self._spawn_desktop_pin(MPV_DESKTOP_TITLE, duration=90.0)
+            self._enable_restore_autostart()
+            self._spawn_desktop_pin(MPV_DESKTOP_TITLE, duration=0)
             self._wait_until_desktop_window(MPV_DESKTOP_TITLE, timeout=20.0)
             return True, "Animowana tapeta już działa (ponownie przypięta do pulpitu)"
 
         if backend == "mpvpaper" and self.is_active():
+            self._enable_restore_autostart()
             return True, "Animowana tapeta już działa (mpvpaper)"
 
-        if self._read_pid() or self._find_player_pids():
+        leftover = self._read_pid() or self._find_player_pids()
+        if not leftover and _in_flatpak():
+            leftover = self._find_player_pids(host=True)
+        if leftover:
             log_restore("killing leftover player from previous session")
             self.stop(cancel_restore=False)
 
@@ -303,17 +383,21 @@ class AnimatedWallpaperManager:
             backend=backend,
         )
         if ok and (self._backend or backend) == "mpv-desktop":
-            if not self._wait_until_desktop_window(MPV_DESKTOP_TITLE, timeout=25.0):
-                log_restore("window missing after start, retrying once")
-                self.stop(cancel_restore=False)
-                ok, msg = self.set_animated(
-                    path,
-                    mute=bool(state.get("mute", True)),
-                    loop=bool(state.get("loop", True)),
-                    set_poster=bool(state.get("set_poster", True)),
-                    backend=backend,
-                )
-                self._wait_until_desktop_window(MPV_DESKTOP_TITLE, timeout=25.0)
+            if not self._wait_until_desktop_window(MPV_DESKTOP_TITLE, timeout=8.0):
+                still = self._proc is not None and self._proc.poll() is None
+                if still:
+                    log_restore("xprop did not confirm DESKTOP; player is alive, pin helper continues")
+                else:
+                    log_restore("window missing after start, retrying once")
+                    self.stop(cancel_restore=False)
+                    ok, msg = self.set_animated(
+                        path,
+                        mute=bool(state.get("mute", True)),
+                        loop=bool(state.get("loop", True)),
+                        set_poster=bool(state.get("set_poster", True)),
+                        backend=backend,
+                    )
+                    self._wait_until_desktop_window(MPV_DESKTOP_TITLE, timeout=8.0)
         return ok, msg
 
     def stop(self, *, cancel_restore: bool = True) -> bool:
@@ -326,23 +410,54 @@ class AnimatedWallpaperManager:
         stopped = False
         had_persist = STATE_FILE.exists() or PID_FILE.exists()
 
-        def _term_then_kill(pid: int) -> bool:
-            """SIGTERM first (player hard-exits cleanly); SIGKILL if stuck."""
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return True
-            except PermissionError:
+        def _term_then_kill(pid: int, *, via_host: bool = False) -> bool:
+            """SIGTERM first (player hard-exits cleanly); SIGKILL if stuck.
+
+            Other Flatpak instances live in another PID namespace, so
+            os.kill() cannot reach them — use flatpak-spawn --host kill.
+            """
+
+            def send(sig: int) -> bool:
+                try:
+                    if via_host:
+                        rc = subprocess.run(
+                            [
+                                "flatpak-spawn", "--host",
+                                "kill", f"-{int(sig)}", str(pid),
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                        )
+                        return rc.returncode == 0
+                    os.kill(pid, sig)
+                    return True
+                except ProcessLookupError:
+                    return True
+                except (PermissionError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
+                    return False
+
+            def alive() -> bool:
+                if via_host:
+                    try:
+                        rc = subprocess.run(
+                            ["flatpak-spawn", "--host", "kill", "-0", str(pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                        )
+                        return rc.returncode == 0
+                    except Exception:
+                        return False
+                return self._pid_alive(pid)
+
+            if not send(signal.SIGTERM) and not via_host:
                 return False
-            # animated_player uses os._exit on SIGTERM — should be instant
             for _ in range(20):  # ~1s
-                if not self._pid_alive(pid):
+                if not alive():
                     return True
                 time.sleep(0.05)
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            send(signal.SIGKILL)
             return True
 
         if self._proc is not None:
@@ -366,7 +481,10 @@ class AnimatedWallpaperManager:
             if _term_then_kill(pid):
                 stopped = True
 
-        # Kill leftover helpers we own (by unique title/args only)
+        # Kill leftover helpers we own (by unique title/args only).
+        # Must also go through the host: a previous Flatpak instance of
+        # Wallora keeps mpv in another PID namespace, and the new GUI's
+        # os.kill() never sees it — leaving a second "window" wallpaper.
         try:
             subprocess.run(
                 ["killall", "-q", "mpvpaper"],
@@ -375,33 +493,14 @@ class AnimatedWallpaperManager:
             )
         except Exception:
             pass
-        # Kill only our mpv wallpaper processes (unique --title)
-        try:
-            out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, errors="ignore")
-            for line in out.splitlines():
-                if MPV_DESKTOP_TITLE in line or "wallora-animated-wallpaper" in line:
-                    try:
-                        pid = int(line.split(None, 1)[0])
-                        if _term_then_kill(pid):
-                            stopped = True
-                    except (ValueError, ProcessLookupError, PermissionError):
-                        pass
-                elif "wallora.animated_player" in line or "animated_player.py" in line:
-                    try:
-                        pid = int(line.split(None, 1)[0])
-                        if pid != os.getpid() and _term_then_kill(pid):
-                            stopped = True
-                    except (ValueError, ProcessLookupError, PermissionError):
-                        pass
-                elif PIN_MARKER in line and "wallora.animated" in line:
-                    try:
-                        pid = int(line.split(None, 1)[0])
-                        if pid != os.getpid() and _term_then_kill(pid):
-                            stopped = True
-                    except (ValueError, ProcessLookupError, PermissionError):
-                        pass
-        except Exception:
-            pass
+        me = os.getpid()
+        for pid in self._find_player_pids(host=False):
+            if pid != me and _term_then_kill(pid, via_host=False):
+                stopped = True
+        if _in_flatpak():
+            for pid in self._find_player_pids(host=True):
+                if _term_then_kill(pid, via_host=True):
+                    stopped = True
 
         self._clear_pid()
         if cancel_restore:
@@ -434,7 +533,6 @@ class AnimatedWallpaperManager:
 
     def _mpv_opts(self, mute: bool, loop: bool) -> str:
         parts = [
-            "no-osc",
             "no-input-default-bindings",
             "no-input-builtin-bindings",
             "no-input-builtin-dragging",
@@ -446,13 +544,77 @@ class AnimatedWallpaperManager:
             "really-quiet",
             "hwdec=auto",
             "vo=gpu",
-            "gpu-context=x11egl",
         ]
+        known = _mpv_option_names()
+        if "osc" in known or "no-osc" in known:
+            parts.insert(0, "no-osc")
         if mute:
             parts.append("no-audio")
         if loop:
             parts.append("loop-file=inf")
+        if known:
+            filtered: list[str] = []
+            for part in parts:
+                name = part.split("=", 1)[0]
+                if name in known or name.removeprefix("no-") in known:
+                    filtered.append(part)
+            parts = filtered
         return " ".join(parts)
+
+    def _popen_and_check(
+        self,
+        cmd: list[str],
+        *,
+        env: Optional[dict] = None,
+        log_name: str = "mpv.log",
+        backend: str,
+    ) -> tuple[bool, str]:
+        """Start player, log stdout/stderr, fail if it dies during option parse."""
+        log_path = Path(GLib.get_user_cache_dir()) / "wallora" / log_name
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            log_f = open(log_path, "w", encoding="utf-8")
+        except OSError as exc:
+            return False, f"{backend}: {exc}"
+        try:
+            log_f.write(" ".join(cmd) + "\n")
+            log_f.flush()
+        except OSError:
+            pass
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=log_f,
+                stderr=log_f,
+                start_new_session=True,
+                env=env,
+            )
+        except Exception as exc:
+            return False, f"{backend}: {exc}"
+        self._write_pid(self._proc.pid)
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            if self._proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if self._proc.poll() is not None:
+            try:
+                log_f.flush()
+                err = log_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                err = ""
+            code = self._proc.returncode
+            try:
+                self._proc.wait(timeout=0.2)
+            except Exception:
+                pass
+            self._proc = None
+            self._clear_pid()
+            lines = [ln for ln in err.strip().splitlines() if ln][-10:]
+            snippet = "\n".join(lines) if lines else f"exit {code}"
+            return False, f"{backend} zakończył się od razu:\n{snippet}"
+        self._backend = backend
+        return True, backend
 
     @staticmethod
     def _x11_window_ids_by_title(title: str) -> list[str]:
@@ -472,8 +634,9 @@ class AnimatedWallpaperManager:
                 ["xprop", "-root", "_NET_CLIENT_LIST"],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                timeout=2,
             )
-        except (subprocess.CalledProcessError, OSError):
+        except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired):
             return []
         hits: list[str] = []
         for wid in re.findall(r"0x[0-9a-fA-F]+", listing):
@@ -482,8 +645,9 @@ class AnimatedWallpaperManager:
                     ["xprop", "-id", wid, "WM_NAME", "_NET_WM_NAME", "WM_CLASS"],
                     text=True,
                     stderr=subprocess.DEVNULL,
+                    timeout=2,
                 )
-            except (subprocess.CalledProcessError, OSError):
+            except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired):
                 continue
             if any(needle in info for needle in wanted):
                 hits.append(wid)
@@ -519,22 +683,152 @@ class AnimatedWallpaperManager:
         except Exception:
             return False
 
+    @staticmethod
+    def _is_gnome_session() -> bool:
+        desk = (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+        return "gnome" in desk
+
+    @staticmethod
+    def _x11_ewmh_pin(xid: int) -> bool:
+        """Ask Mutter to treat the window as wallpaper (ClientMessage + type).
+
+        xprop -set writes the atoms, but GNOME only honors skip-taskbar /
+        below after a _NET_WM_STATE ClientMessage. Without that, Super
+        still shows wallora-desktop-wallpaper as a normal overview window.
+        """
+        try:
+            import ctypes
+            import ctypes.util
+            from ctypes import c_char_p, c_int, c_long, c_ulong, c_void_p, Structure
+        except Exception:
+            return False
+        lib = ctypes.util.find_library("X11")
+        if not lib:
+            return False
+        try:
+            x11 = ctypes.cdll.LoadLibrary(lib)
+            x11.XOpenDisplay.restype = c_void_p
+            x11.XOpenDisplay.argtypes = [c_char_p]
+            x11.XDefaultRootWindow.restype = c_ulong
+            x11.XDefaultRootWindow.argtypes = [c_void_p]
+            x11.XInternAtom.restype = c_ulong
+            x11.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+            x11.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, c_void_p]
+            x11.XChangeProperty.argtypes = [
+                c_void_p, c_ulong, c_ulong, c_ulong, c_int, c_int, c_void_p, c_int,
+            ]
+            x11.XLowerWindow.argtypes = [c_void_p, c_ulong]
+            x11.XSync.argtypes = [c_void_p, c_int]
+            x11.XCloseDisplay.argtypes = [c_void_p]
+
+            class XClientMessageEvent(Structure):
+                _fields_ = [
+                    ("type", c_int),
+                    ("serial", c_ulong),
+                    ("send_event", c_int),
+                    ("display", c_void_p),
+                    ("window", c_ulong),
+                    ("message_type", c_ulong),
+                    ("format", c_int),
+                    ("data", c_long * 5),
+                ]
+
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                return False
+            root = x11.XDefaultRootWindow(dpy)
+
+            def atom(name: str) -> int:
+                return x11.XInternAtom(dpy, name.encode(), 0)
+
+            XA_ATOM = 4
+            XA_CARDINAL = 6
+            PropModeReplace = 0
+            ClientMessage = 33
+            SubstructureNotifyMask = 1 << 19
+            SubstructureRedirectMask = 1 << 20
+            net_state = atom("_NET_WM_STATE")
+            type_atom = atom("_NET_WM_WINDOW_TYPE")
+            type_desktop = atom("_NET_WM_WINDOW_TYPE_DESKTOP")
+            desktop_atom = atom("_NET_WM_DESKTOP")
+
+            arr = (c_ulong * 1)(type_desktop)
+            x11.XChangeProperty(
+                dpy, xid, type_atom, XA_ATOM, 32, PropModeReplace,
+                ctypes.cast(arr, c_void_p), 1,
+            )
+            desk = (c_ulong * 1)(0xFFFFFFFF)
+            x11.XChangeProperty(
+                dpy, xid, desktop_atom, XA_CARDINAL, 32, PropModeReplace,
+                ctypes.cast(desk, c_void_p), 1,
+            )
+
+            def send_state(a: int, b: int = 0) -> None:
+                ev = XClientMessageEvent()
+                ev.type = ClientMessage
+                ev.window = xid
+                ev.message_type = net_state
+                ev.format = 32
+                ev.data[0] = 1  # _NET_WM_STATE_ADD
+                ev.data[1] = a
+                ev.data[2] = b
+                ev.data[3] = 1  # source: application
+                ev.data[4] = 0
+                x11.XSendEvent(
+                    dpy, root, 0,
+                    SubstructureNotifyMask | SubstructureRedirectMask,
+                    ctypes.byref(ev),
+                )
+
+            send_state(atom("_NET_WM_STATE_SKIP_TASKBAR"), atom("_NET_WM_STATE_SKIP_PAGER"))
+            send_state(atom("_NET_WM_STATE_BELOW"), atom("_NET_WM_STATE_STICKY"))
+            # mpv maps as a normal app first; clear urgency so GNOME
+            # does not treat the wallpaper as "needs attention".
+            ev = XClientMessageEvent()
+            ev.type = ClientMessage
+            ev.window = xid
+            ev.message_type = net_state
+            ev.format = 32
+            ev.data[0] = 0  # _NET_WM_STATE_REMOVE
+            ev.data[1] = atom("_NET_WM_STATE_DEMANDS_ATTENTION")
+            ev.data[2] = 0
+            ev.data[3] = 1
+            ev.data[4] = 0
+            x11.XSendEvent(
+                dpy, root, 0,
+                SubstructureNotifyMask | SubstructureRedirectMask,
+                ctypes.byref(ev),
+            )
+            x11.XLowerWindow(dpy, xid)
+            x11.XSync(dpy, 0)
+            x11.XCloseDisplay(dpy)
+            return True
+        except Exception:
+            return False
+
     @classmethod
     def _x11_apply_desktop_hints(cls, wid: str) -> bool:
         if not shutil.which("xprop"):
             return False
+        # DESKTOP + BELOW is the layer that actually shows over GNOME's
+        # wallpaper. A NORMAL+maximized window (tried in 0.2.16) made mpv
+        # a zombie and hid even wallpapers that used to work.
+        wtype = "_NET_WM_WINDOW_TYPE_DESKTOP"
+        state = (
+            "_NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, "
+            "_NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER"
+        )
         cmds = [
             [
                 "xprop", "-id", wid,
                 "-f", "_NET_WM_WINDOW_TYPE", "32a",
-                "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP",
+                "-set", "_NET_WM_WINDOW_TYPE", wtype,
             ],
             [
                 "xprop", "-id", wid,
                 "-f", "_NET_WM_STATE", "32a",
                 "-set", "_NET_WM_STATE",
-                "_NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, "
-                "_NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER",
+                state,
             ],
             [
                 "xprop", "-id", wid,
@@ -544,36 +838,55 @@ class AnimatedWallpaperManager:
         ]
         ok = all(_run(cmd) for cmd in cmds)
         try:
-            cls._x11_shape_input_empty(int(wid, 16))
+            xid = int(wid, 16)
         except ValueError:
-            pass
+            xid = 0
+        if xid:
+            cls._x11_ewmh_pin(xid)
+            cls._x11_shape_input_empty(xid)
         return ok
 
     @classmethod
     def _x11_mark_desktop_by_title(cls, title: str, timeout: float = 5.0) -> bool:
-        """Find X11 window by name and pin it as a click-through desktop layer."""
+        """Pin *every* matching X11 window as a click-through desktop layer.
+
+        Returning on the first success left a second mpv (new wallpaper)
+        as a normal GNOME window while an older leftover already had
+        TYPE_DESKTOP.
+        """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            for wid in cls._x11_window_ids_by_title(title):
-                if cls._x11_apply_desktop_hints(wid):
+            wids = cls._x11_window_ids_by_title(title)
+            if wids:
+                ok = True
+                for wid in wids:
+                    if not cls._x11_apply_desktop_hints(wid):
+                        ok = False
+                if ok and cls.x11_window_is_desktop(title):
                     return True
             time.sleep(0.15)
-        return False
+        return cls.x11_window_is_desktop(title)
 
     @classmethod
     def x11_window_is_desktop(cls, title: str) -> bool:
-        for wid in cls._x11_window_ids_by_title(title):
+        wids = cls._x11_window_ids_by_title(title)
+        if not wids:
+            return False
+        for wid in wids:
             try:
                 info = subprocess.check_output(
-                    ["xprop", "-id", wid, "_NET_WM_WINDOW_TYPE"],
+                    ["xprop", "-id", wid, "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"],
                     text=True,
                     stderr=subprocess.DEVNULL,
+                    timeout=2,
                 )
-            except (subprocess.CalledProcessError, OSError):
-                continue
-            if "_NET_WM_WINDOW_TYPE_DESKTOP" in info:
-                return True
-        return False
+            except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired):
+                return False
+            if "_NET_WM_WINDOW_TYPE_DESKTOP" not in info:
+                return False
+            if "_NET_WM_STATE_SKIP_TASKBAR" not in info:
+                return False
+        return True
 
     @classmethod
     def _wait_until_desktop_window(cls, title: str, timeout: float = 20.0) -> bool:
@@ -644,6 +957,7 @@ class AnimatedWallpaperManager:
         if loop:
             mpv_args.append("--loop-file=inf")
         mpv_args.append(str(path))
+        mpv_args = _mpv_argv_supported(mpv_args)
         # xwinwrap -fs -fdt -ni -b -nf -- mpv ...
         cmd = ["xwinwrap", "-fs", "-fdt", "-ni", "-b", "-nf", "--"] + mpv_args
         try:
@@ -684,39 +998,40 @@ class AnimatedWallpaperManager:
             "--no-border",
             "--geometry=100%x100%+0+0",
             "--panscan=1.0",
-            "--hwdec=auto",
-            "--vo=gpu",
-            "--gpu-context=x11egl",
             "--x11-name=wallora-desktop",
             "--stop-screensaver=no",
             "--keep-open=yes",
         ]
+        # NVIDIA + Vulkan/gpu + XWayland DESKTOP often paints one frozen
+        # frame for H.264 MP4 (WebM/VP9 still moved). Plain X11 output
+        # actually updates on the desktop layer.
+        if self._is_gnome_session():
+            cmd.extend(["--vo=x11", "--hwdec=no"])
+        else:
+            cmd.extend(["--hwdec=auto", "--vo=gpu"])
         if mute:
             cmd.append("--no-audio")
         # Critical: infinite file loop (Gtk MediaFile loop is broken for WebM)
         cmd.append("--loop-file=inf" if loop else "--loop-file=no")
         cmd.append(str(path))
+        cmd = _mpv_argv_supported(cmd)
 
-        try:
-            env = os.environ.copy()
-            # Native Wayland mpv is a normal GNOME app window (steals hover/cursor).
-            # Force XWayland so we can mark it DESKTOP + click-through.
-            env.pop("WAYLAND_DISPLAY", None)
-            env["GDK_BACKEND"] = "x11"
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                env=env,
-            )
-            self._write_pid(self._proc.pid)
-            self._backend = "mpv-desktop"
+        env = os.environ.copy()
+        # Native Wayland mpv is a normal GNOME app window (steals hover/cursor).
+        # Force XWayland so we can mark it DESKTOP + click-through.
+        env.pop("WAYLAND_DISPLAY", None)
+        env["GDK_BACKEND"] = "x11"
+        ok, msg = self._popen_and_check(
+            cmd, env=env, log_name="mpv.log", backend="mpv-desktop"
+        )
+        if ok:
             # Must outlive this process: login restore exits right after start.
-            self._spawn_desktop_pin(title, duration=90.0)
-            return True, "mpv-desktop"
-        except Exception as e:
-            return False, f"mpv-desktop: {e}"
+            # 0 = keep pinning until mpv disappears (GNOME restacks otherwise)
+            self._spawn_desktop_pin(title, duration=0)
+            self._wait_until_desktop_window(title, timeout=8.0)
+            if self._proc is not None and self._proc.poll() is not None:
+                return False, "mpv zakończył się tuż po starcie (okno pulpitu)"
+        return ok, msg
 
     def _start_mpv_window(self, path: Path, mute: bool, loop: bool) -> tuple[bool, str]:
         if not shutil.which("mpv"):
@@ -741,18 +1056,8 @@ class AnimatedWallpaperManager:
         if loop:
             cmd.append("--loop-file=inf")
         cmd.append(str(path))
-        try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            self._write_pid(self._proc.pid)
-            self._backend = "mpv-window"
-            return True, "mpv-window"
-        except Exception as e:
-            return False, f"mpv: {e}"
+        cmd = _mpv_argv_supported(cmd)
+        return self._popen_and_check(cmd, log_name="mpv.log", backend="mpv-window")
 
     def _start_gtk_player(self, path: Path, mute: bool, loop: bool) -> tuple[bool, str]:
         """
@@ -878,23 +1183,19 @@ class AnimatedWallpaperManager:
             return False
         return bool(self._x11_window_ids_by_title(MPV_DESKTOP_TITLE))
 
-    def _find_player_pids(self) -> list[int]:
+    def _find_player_pids(self, *, host: bool = False) -> list[int]:
         pids: list[int] = []
+        cmd = ["ps", "-eo", "pid,args"]
+        if host:
+            if not shutil.which("flatpak-spawn"):
+                return pids
+            cmd = ["flatpak-spawn", "--host", *cmd]
         try:
-            out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, errors="ignore")
+            out = subprocess.check_output(cmd, text=True, errors="ignore", timeout=8)
         except Exception:
             return pids
         for line in out.splitlines():
-            if not any(
-                marker in line
-                for marker in (
-                    MPV_DESKTOP_TITLE,
-                    "wallora-animated-wallpaper",
-                    "wallora.animated_player",
-                    "animated_player.py",
-                    "mpvpaper",
-                )
-            ):
+            if not _line_is_wallpaper_proc(line):
                 continue
             try:
                 pid = int(line.split(None, 1)[0])
@@ -1013,10 +1314,15 @@ def acquire_restore_lock():
 
 
 def maintain_x11_desktop_window(title: str, duration: float = 90.0) -> bool:
-    """Keep applying DESKTOP / click-through hints for `duration` seconds."""
+    """Keep applying desktop / below / click-through hints.
+
+    duration <= 0 means until the player window disappears (GNOME restacks
+    XWayland windows if we stop pinning).
+    """
     PIN_LOG.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.time() + max(1.0, duration)
+    deadline = None if duration <= 0 else time.time() + max(1.0, duration)
     saw = False
+    missing = 0
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         with PIN_LOG.open("a", encoding="utf-8") as fh:
@@ -1024,8 +1330,9 @@ def maintain_x11_desktop_window(title: str, duration: float = 90.0) -> bool:
     except Exception:
         pass
 
-    while time.time() < deadline:
+    while deadline is None or time.time() < deadline:
         if AnimatedWallpaperManager._x11_mark_desktop_by_title(title, timeout=1.2):
+            missing = 0
             if not saw:
                 saw = True
                 try:
@@ -1035,6 +1342,9 @@ def maintain_x11_desktop_window(title: str, duration: float = 90.0) -> bool:
                     pass
             time.sleep(1.5)
         else:
+            missing += 1
+            if deadline is None and missing >= 12:
+                break
             time.sleep(0.3)
 
     try:
