@@ -5,8 +5,11 @@ build-dir/
 .flatpak-builder/
 flatpak-repo/
 *.flatpak
+dist/
 .cache/
 config/wallora/
 *.log
 current_wallpaper.jpg
 thumbnails/
+
+/wallora_loop_20s.mp4

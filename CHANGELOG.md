@@ -1,5 +1,63 @@
 # Changelog
 
+## 3.3.2 — tapeta nie zasłania ikon pulpitu
+
+### Naprawione
+- Animowane okno nie dostaje już stanu „pod spodem”. Mutter kładzie ten stan nad warstwą pulpitu, więc film zasłaniał foldery
+- Na GNOME Wayland sam typ pulpitu i tak zostaje nad ikonami Desktop Icons, bo to okno X11. Rozszerzenie `wallora-desktop@gorian` opuszcza je pod foldery i pliki i oddaje kliknięcia. GNOME wczytuje je przy następnym logowaniu
+
+## 3.3.1 — filmy na playliście grają raz, bez mignięcia
+
+### Zmienione
+- Playlista złożona z samych filmów gra każdy plik raz i od razu przechodzi do następnego. Nie czeka na interwał i nie restartuje odtwarzacza
+- Przejście nie zmienia statycznej tapety, więc GNOME nie robi efektu zanikania
+- Okno wideo jest warstwą pulpitu zanim się pojawi. Przy włączeniu nie miga już zwykłe okno
+
+## 3.3.0 — nazwane playlisty
+
+### Dodane
+- Sekcja **Playlisty** w pasku bocznym: nazwa, **Zapisz**, **Nowa**, lista zapisów, **Wczytaj**, **Zmień** i **Usuń**
+- Zapis zostaje w ustawieniach Wallory. Wczytanie otwiera tę listę i ustawia ją jako źródło automatycznej zmiany
+- Otwarta playlista bez zapisu jest opisana jako niezapisana. Zmiana kolejności nie nadpisuje zapisu, dopóki nie naciśniesz Zapisz
+
+## 3.2.0 — playlist tapet
+
+### Dodane
+- Playlist: własna kolejność tapet (przycisk „Do playlisty”, filtr Playlist, strzałki w górę i w dół)
+- Odtwarzanie tej listy albo biblioteki **po kolei** albo **losowo**. Losowo przechodzi całą listę bez powtórki, potem tasuje od nowa
+- Na pasku widać źródło (wszystkie, ulubione, ostatnie, playlista) i tryb
+
+### Naprawione
+- Tryb po kolei brał w kółko tę samą tapetę. Teraz idzie po liście i zawija się na początek
+
+## 3.1.0 — Windows
+
+### Dodane
+- Ta sama Wallora 3 działa na Windows 10 i 11. Statyczna tapeta idzie przez pulpit Windowsa (wypełnij, dopasuj, rozciągnij, wyśrodkuj, kafelki, rozpięcie). Animacja (MP4, WebM, GIF) gra za ikonami przez mpv. Ekran blokady (Win+L) jest osobno od pulpitu
+- Autostart losowej tapety i wznowienie animacji po zalogowaniu zapisują się w rejestrze użytkownika
+- Import teł Steam czyta instalację z rejestru
+- `windows\zainstaluj.ps1` stawia MSYS2, GTK 4, libadwaita, Pythona, Pillow, mpv i skrót na pulpicie
+
+## 3.0.1 — korekcja obrazu w osobnym oknie
+
+### Zmienione
+- Korekcja obrazu nie siedzi już w pasku biblioteki. Otwiera się własnym oknem (przycisk w pasku i ikona w nagłówku), z dużym podglądem
+- Suwaki są w grupach: światło, kolor, szczegół, krawędzie, tło po bokach. Tło po bokach jest aktywne przy skalowaniu z rozmytym tłem
+- Doszły cienie i światła, wyglądy (ciepły, kinowy, nocny i inne), podgląd oryginału i reset jednego suwaka. Zapis suwaka czeka, aż przestanie się ruszać
+
+## 3.0.0 — Wallora 3
+
+### Zmienione
+- Aplikacja nazywa się Wallora 3. Identyfikator Flatpak (`org.wallora.Wallora`), ustawienia i folder źródeł `wallora-v2` zostają
+
+### Dodane
+- Ta paczka wnosi też osobną statyczną tapetę ekranu logowania z 0.2.21
+
+## 0.2.21 — osobna statyczna tapeta ekranu logowania
+
+### Dodane
+- Przycisk „Na ekran logowania” i sekcja w preferencjach ustawiają obraz GDM niezależnie od pulpitu. Film trafia tam jako jedna klatka. Zapis prosi o klucz FIDO. Widać go po wylogowaniu. `--set-login PLIK` i `--clear-login`
+
 ## 0.2.20 — animowana tapeta wraca po restarcie (Flatpak)
 
 ### Naprawione

@@ -162,6 +162,12 @@ def steam_root_candidates() -> list[Path]:
         home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
         home / "snap/steam/common/.local/share/Steam",
     ]
+    try:
+        from wallora.win32desk import steam_install_dirs
+
+        cands = steam_install_dirs() + cands
+    except Exception:
+        pass
     out: list[Path] = []
     seen: set[str] = set()
     for p in cands:
@@ -385,7 +391,7 @@ def discover_equipped_from_api(
             req = urllib.request.Request(
                 url,
                 headers={
-                    "User-Agent": "Wallora/0.2 (Steam equipped profile items)",
+                    "User-Agent": "Wallora/3.0 (Steam equipped profile items)",
                     "Accept": "application/json",
                 },
             )
@@ -631,7 +637,7 @@ def discover_from_owned_profile_items(
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Wallora/0.2 (Steam owned profile items)",
+                "User-Agent": "Wallora/3.0 (Steam owned profile items)",
                 "Accept": "application/json",
             },
         )
@@ -724,7 +730,7 @@ def discover_from_inventory(
                 req = urllib.request.Request(
                     url,
                     headers={
-                        "User-Agent": "Wallora/0.2 (Steam inventory import)",
+                        "User-Agent": "Wallora/3.0 (Steam inventory import)",
                         "Accept": "application/json",
                         "Cookie": cookie_header,
                     },
@@ -997,7 +1003,7 @@ def _download(url: str, dest: Path, timeout: float = 45.0) -> bool:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Wallora/0.2 (Steam profile wallpaper import)",
+                "User-Agent": "Wallora/3.0 (Steam profile wallpaper import)",
                 "Accept": "*/*",
             },
         )

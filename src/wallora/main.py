@@ -177,6 +177,8 @@ def _import_session_environment() -> None:
 
 def _wait_for_session(timeout: float = 90.0) -> bool:
     """Wait until display/session env is available (autostart can race DE startup)."""
+    if sys.platform == "win32":
+        return True
     import time
 
     deadline = time.time() + timeout
@@ -308,6 +310,58 @@ def restore_animated_wallpaper(silent: bool = False) -> bool:
         return False
 
 
+def _flag_value(flag: str) -> str | None:
+    """Value of `--flag VALUE` or `--flag=VALUE`."""
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith(flag + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def apply_wallpaper_file() -> bool:
+    """Set one rendered still or video as the desktop wallpaper.
+
+    Stills go through WallpaperSetter (and stop a running animation).
+    Video and GIF go through the animated player, with a poster frame
+    and restore-after-login.
+    """
+    raw = _flag_value("--set")
+    if not raw:
+        print("Wallora: podaj plik, np. wallora --set obraz.png")
+        return False
+    path = os.path.abspath(os.path.expanduser(raw))
+    if not os.path.isfile(path):
+        print(f"Wallora: plik nie istnieje: {path}")
+        return False
+    from pathlib import Path
+
+    from wallora.utils import is_animated_media
+
+    file_path = Path(path)
+    try:
+        if is_animated_media(file_path):
+            from wallora.animated import AnimatedWallpaperManager
+
+            ok, msg = AnimatedWallpaperManager().set_animated(
+                file_path, mute=True, loop=True, set_poster=True
+            )
+            print(f"Wallora: {msg}")
+            return ok
+        setter = WallpaperSetter()
+        ok = setter.set_wallpaper(file_path, scaling="fill")
+        if ok:
+            print(f"Wallora: ustawiono tapetę: {file_path.name}")
+        else:
+            print("Wallora: nie udało się ustawić tapety.")
+        return ok
+    except Exception as e:
+        print(f"Wallora error (--set): {e}")
+        return False
+
+
 def main():
     # Support CLI flag for "change wallpaper on login"
     if "--random" in sys.argv or "--set-random" in sys.argv:
@@ -331,13 +385,16 @@ def main():
         return 0
 
     if "--help" in sys.argv or "-h" in sys.argv:
-        print("Wallora v2 - Zaawansowany menedżer tapet (animowane + statyczne)")
+        print("Wallora 3 - Zaawansowany menedżer tapet (animowane + statyczne)")
         print("Użycie:")
         print("  wallora                      Uruchom interfejs graficzny")
         print("  wallora --random             Ustaw losową tapetę i zakończ (autostart)")
         print("  wallora --restore-animated   Przywróć animowaną tapetę po restarcie")
         print("  wallora --release-session    Zatrzymaj odtwarzacz (zostaw autostart)")
         print("  wallora --stop-animated      Zatrzymaj animowaną tapetę")
+        print("  wallora --set PLIK           Ustaw ten obraz lub wideo jako tapetę")
+        print("  wallora --set-login PLIK     Ekran logowania (Linux) albo blokady (Windows)")
+        print("  wallora --clear-login        Domyślny kolor ekranu logowania")
         print("  wallora --export-favorites [FOLDER]")
         print("      Skopiuj ulubione do folderu (domyślnie z preferencji / Dokumenty)")
         print("  wallora --restore-favorites [FOLDER]")
@@ -380,6 +437,30 @@ def main():
         result = vault.restore(folder)
         print(f"Wallora: {result.get('msg')}")
         return 0 if result.get("ok") else 1
+
+    if "--set" in sys.argv or any(a.startswith("--set=") for a in sys.argv):
+        ok = apply_wallpaper_file()
+        return 0 if ok else 1
+
+    if "--clear-login" in sys.argv:
+        from wallora.login_background import clear_login_wallpaper
+
+        ok, msg = clear_login_wallpaper()
+        print(f"Wallora: {msg}")
+        return 0 if ok else 1
+
+    if "--set-login" in sys.argv or any(a.startswith("--set-login=") for a in sys.argv):
+        from pathlib import Path
+
+        from wallora.login_background import set_login_wallpaper
+
+        raw = _flag_value("--set-login")
+        if not raw:
+            print("Wallora: podaj plik, np. wallora --set-login obraz.png")
+            return 1
+        ok, msg = set_login_wallpaper(Path(os.path.abspath(os.path.expanduser(raw))))
+        print(f"Wallora: {msg}")
+        return 0 if ok else 1
 
     if "--stop-animated" in sys.argv:
         from wallora.animated import AnimatedWallpaperManager

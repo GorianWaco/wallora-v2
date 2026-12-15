@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>org.wallora.Wallora</id>
-  <name>Wallora 2</name>
+  <name>Wallora 3</name>
   <summary>Wallpaper manager with animated video support</summary>
   <summary xml:lang="pl">Menedżer tapet ze wsparciem animacji</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -13,12 +13,12 @@
   <url type="bugtracker">https://github.com/GorianWaco/wallora-v2/issues</url>
   <description>
     <p>
-      Wallora 2 is a GTK4/libadwaita wallpaper manager for Linux. It handles
+      Wallora 3 is a GTK4/libadwaita wallpaper manager for Linux. It handles
       static images (color correction, scaling, slideshow) and animated
       wallpapers (MP4, WebM, MKV, MOV, AVI, GIF).
     </p>
     <p xml:lang="pl">
-      Wallora 2 to menedżer tapet GTK4/libadwaita dla Linuksa. Obsługuje
+      Wallora 3 to menedżer tapet GTK4/libadwaita dla Linuksa. Obsługuje
       statyczne obrazy (korekcja, skalowanie, slideshow) oraz animowane
       tapety (MP4, WebM, MKV, MOV, AVI, GIF).
     </p>
@@ -27,12 +27,16 @@
       <li>Favorites vault outside the system disk</li>
       <li>Import of Steam profile backgrounds</li>
       <li>Restore live wallpaper after login</li>
+      <li>Separate still image for the GDM login screen</li>
+      <li>Named wallpaper playlists, saved and loaded from the sidebar</li>
     </ul>
     <ul xml:lang="pl">
       <li>Animowane tapety na GNOME, Hyprland/Sway i X11</li>
       <li>Kopia ulubionych poza systemem</li>
       <li>Import teł profilu Steam</li>
       <li>Przywracanie animacji po zalogowaniu</li>
+      <li>Osobny statyczny obraz ekranu logowania GDM</li>
+      <li>Nazwane playlisty tapet, zapis i wczytanie z paska bocznego</li>
     </ul>
   </description>
   <launchable type="desktop-id">org.wallora.Wallora.desktop</launchable>
@@ -53,6 +57,42 @@
     <category>GTK</category>
   </categories>
   <releases>
+    <release version="3.3.2" date="2026-12-01">
+      <description>
+        <p>The animated wallpaper no longer asks to stay above the desktop layer. On GNOME Wayland a small extension keeps that window under the desktop folders.</p>
+        <p xml:lang="pl">Animowana tapeta nie prosi już o warstwę nad pulpitem. Na GNOME Wayland małe rozszerzenie trzyma to okno pod folderami pulpitu.</p>
+      </description>
+    </release>
+    <release version="3.3.1" date="2026-11-26">
+      <description>
+        <p>A playlist of only videos plays each file once and continues in the same desktop window. The wallpaper does not fade, and no normal window flashes when playback starts.</p>
+        <p xml:lang="pl">Playlista samych filmów gra każdy plik raz i przechodzi dalej w tym samym oknie pulpitu. Tapeta nie zanika, a przy starcie nie miga zwykłe okno.</p>
+      </description>
+    </release>
+    <release version="3.3.0" date="2026-11-26">
+      <description>
+        <p>Name a wallpaper playlist, save it, and load it later from the sidebar. The open list stays unsaved until you press Save.</p>
+        <p xml:lang="pl">Playlistę tapet nazywasz, zapisujesz i wczytujesz z paska bocznego. Otwarta lista zostaje niezapisana, dopóki nie naciśniesz Zapisz.</p>
+      </description>
+    </release>
+    <release version="3.0.1" date="2026-11-02">
+      <description>
+        <p>Image correction opens in its own window, with a large preview, grouped sliders, shadows and highlights, and named looks. The library sidebar no longer holds the sliders.</p>
+        <p xml:lang="pl">Korekcja obrazu otwiera się w osobnym oknie, z dużym podglądem, suwakami w grupach, cieniami i światłami oraz gotowymi wyglądami. Pasek biblioteki nie trzyma już suwaków.</p>
+      </description>
+    </release>
+    <release version="3.0.0" date="2026-10-27">
+      <description>
+        <p>The app is now Wallora 3. The installation and settings stay the same. This build also adds a separate still picture for the GDM login screen. It does not change the desktop wallpaper. A video becomes one frame. Applying it asks for the FIDO key and shows up after logout.</p>
+        <p xml:lang="pl">Aplikacja nazywa się teraz Wallora 3. Instalacja i ustawienia zostają. Ta wersja dodaje też osobny statyczny obraz ekranu logowania GDM. Nie zmienia tapety pulpitu. Film staje się jedną klatką. Zapis prosi o klucz FIDO i widać go po wylogowaniu.</p>
+      </description>
+    </release>
+    <release version="0.2.21" date="2026-10-27">
+      <description>
+        <p>A separate still picture for the GDM login screen. It does not change the desktop wallpaper. Video becomes one frame. Applying it asks for the FIDO key and shows up after logout.</p>
+        <p xml:lang="pl">Osobny statyczny obraz ekranu logowania GDM. Nie zmienia tapety pulpitu. Film staje się jedną klatką. Zapis prosi o klucz FIDO i widać go po wylogowaniu.</p>
+      </description>
+    </release>
     <release version="0.2.20" date="2026-09-20">
       <description>
         <p>Fix restore after reboot for the Flatpak build: autostart and the user systemd unit were written inside the sandbox, so GNOME never launched the player. They now go to the real ~/.config.</p>

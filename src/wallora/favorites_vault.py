@@ -19,13 +19,13 @@ from wallora.utils import find_media_in_folder
 
 INDEX_NAME = "wallora-favorites.json"
 README_NAME = "CZYTAJ-MNIE.txt"
-README_TEXT = """Kopie ulubionych tapet z Wallora 2
+README_TEXT = """Kopie ulubionych tapet z Wallora 3
 =================================
 
 Ten folder jest niezależny od instalacji systemu.
-Po przeinstalowaniu Linuksa:
+Po przeinstalowaniu systemu:
 
-1. Zainstaluj Wallorę 2
+1. Zainstaluj Wallorę 3
 2. Preferencje → Ulubione poza systemem → Wybierz ten folder
 3. Kliknij „Przywróć ulubione z folderu”
 

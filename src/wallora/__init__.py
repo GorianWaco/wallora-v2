@@ -1,2 +1,2 @@
-__version__ = "0.2.20"
+__version__ = "3.3.2"
 APP_ID = "org.wallora.Wallora"

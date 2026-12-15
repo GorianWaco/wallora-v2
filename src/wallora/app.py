@@ -39,11 +39,11 @@ class WalloraApp(Adw.Application):
     def on_about(self, *args):
         about = Adw.AboutWindow(
             transient_for=self.window,
-            application_name="Wallora 2",
+            application_name="Wallora 3",
             application_icon=APP_ID,
             developer_name="GorianWaco",
             version=__version__,
-            comments="Tapety animowane + kopia ulubionych poza systemem + Steam",
+            comments="Tapety animowane, osobny ekran logowania, kopia ulubionych i Steam",
             website="https://github.com/GorianWaco/wallora-v2",
             issue_url="https://github.com/GorianWaco/wallora-v2/issues",
             license_type=Gtk.License.MIT_X11,

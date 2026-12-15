@@ -1,0 +1,8 @@
+{
+  "uuid": "wallora-login@gorian",
+  "name": "Wallora 3 — ekran logowania",
+  "description": "Statyczna tapeta ekranu logowania GDM. Nie zmienia pulpitu.",
+  "shell-version": ["51"],
+  "session-modes": ["gdm"],
+  "version": 2
+}

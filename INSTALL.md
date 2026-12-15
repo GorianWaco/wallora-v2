@@ -1,6 +1,6 @@
-# Instalacja Wallory 2
+# Instalacja Wallory 3
 
-Wallora 2 to menedżer tapet na Linuxa (statyczne + animowane: MP4, WebM, GIF…).
+Wallora 3 to menedżer tapet na Linuxa (statyczne + animowane: MP4, WebM, GIF…).
 Najprościej zainstalować ją jako **Flatpak** z GitHub Releases.
 
 Pakiet: https://github.com/GorianWaco/wallora-v2/releases/latest
@@ -23,7 +23,7 @@ Skrypt:
 4. zainstaluje Wallorę dla Twojego użytkownika
 5. dołoży kodeki do animowanych tapet
 
-Przy **pierwszym razie** Flatpak dociągnie runtime GNOME (~400 MB). Potem odpalasz z menu (**Wallora 2**) albo:
+Przy **pierwszym razie** Flatpak dociągnie runtime GNOME (~400 MB). Potem odpalasz z menu (**Wallora 3**) albo:
 
 ```bash
 flatpak run org.wallora.Wallora
@@ -82,7 +82,7 @@ albo ze skryptu, bez pobierania z sieci:
 
 ### Krok 5 — uruchom
 
-Menu aplikacji → **Wallora 2**, albo:
+Menu aplikacji → **Wallora 3**, albo:
 
 ```bash
 flatpak run org.wallora.Wallora
@@ -134,6 +134,20 @@ Powstanie `Wallora-<wersja>.flatpak`.
 | Aktualizacja | ten sam `install.sh` albo nowszy `.flatpak` |
 | Odinstalowanie | `./install.sh --uninstall` albo `flatpak uninstall --user org.wallora.Wallora` |
 | Dane użytkownika | zostają w `~/.config/wallora/` i `~/.var/app/org.wallora.Wallora/` |
+
+---
+
+## Windows 10 / 11
+
+W PowerShellu, w folderze repozytorium:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\zainstaluj.ps1
+```
+
+Potem skrót **Wallora 3** na pulpicie albo `windows\wallora.cmd`.
+
+Animowane tapety potrzebują mpv (skrypt go instaluje) i grają za ikonami. Przycisk ekranu logowania na Windowsie ustawia ekran blokady (Win+L), nie pulpit. Ustawienia: `%APPDATA%\wallora`.
 
 ---
 

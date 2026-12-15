@@ -1,0 +1,9 @@
+/* GNOME Shell 51 greeter paints #lockDialogGroup as a flat color and
+   ignores picture-uri. This sheet is loaded only in the gdm session. */
+#lockDialogGroup {
+  background-color: transparent !important;
+  background-image: url("file:///usr/local/share/wallora/login-background.jpg") !important;
+  background-size: cover !important;
+  background-position: center !important;
+  background-repeat: no-repeat !important;
+}

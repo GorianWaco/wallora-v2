@@ -1,0 +1,8 @@
+{
+  "uuid": "wallora-desktop@gorian",
+  "name": "Wallora pod ikonami",
+  "description": "Trzyma animowaną tapetę Wallora pod folderami i plikami pulpitu.",
+  "shell-version": ["51"],
+  "session-modes": ["user"],
+  "version": 1
+}

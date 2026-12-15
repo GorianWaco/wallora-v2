@@ -1,5 +1,6 @@
 """Utility functions for Wallora."""
 import hashlib
+import sys
 from pathlib import Path
 from typing import Iterable, List
 
@@ -106,6 +107,10 @@ def scale_pixbuf_keep_aspect(pixbuf: GdkPixbuf.Pixbuf, max_w: int, max_h: int) -
 
 def get_primary_monitor_geometry() -> tuple[int, int]:
     """Return (width, height) of primary (or first) monitor."""
+    if sys.platform == "win32":
+        from wallora.win32desk import primary_monitor_size
+
+        return primary_monitor_size()
     display = Gdk.Display.get_default()
     if not display:
         return 1920, 1080
@@ -129,6 +134,10 @@ def get_primary_monitor_geometry() -> tuple[int, int]:
 
 def get_all_monitors_geometry() -> List[tuple[int, int, int, int]]:
     """Return list of (x, y, w, h) for all monitors."""
+    if sys.platform == "win32":
+        from wallora.win32desk import all_monitors
+
+        return all_monitors()
     display = Gdk.Display.get_default()
     if not display:
         return [(0, 0, 1920, 1080)]

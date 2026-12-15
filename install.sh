@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Instalator Wallory 2 (Flatpak) z GitHub Releases.
+# Instalator Wallory 3 (Flatpak) z GitHub Releases.
 #
 # Znajomi:
 #   curl -fsSL https://raw.githubusercontent.com/GorianWaco/wallora-v2/main/install.sh | bash
@@ -155,7 +155,7 @@ if [ "$MODE" = uninstall ]; then
     exit 0
 fi
 
-say "=== Instalator Wallory 2 ==="
+say "=== Instalator Wallory 3 ==="
 ensure_flatpak
 ensure_flathub
 
@@ -179,7 +179,7 @@ install_codecs
 
 say ""
 say "=== Gotowe ==="
-say "Uruchom z menu aplikacji (Wallora 2) albo:"
+say "Uruchom z menu aplikacji (Wallora 3) albo:"
 say "  flatpak run $APP_ID"
 say ""
 say "Aktualizacja: odpal ten sam skrypt jeszcze raz."

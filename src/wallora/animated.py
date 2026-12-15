@@ -1,4 +1,4 @@
-"""Animated (video/GIF) wallpaper backends for Wallora v2.
+"""Animated (video/GIF) wallpaper backends for Wallora 3.
 
 Backends (tried in order of suitability for the current session):
   1. mpvpaper  — Wayland wlroots (Hyprland, Sway, …)
@@ -27,6 +27,7 @@ from typing import Optional
 from gi.repository import GLib
 
 from wallora.utils import is_video_file, VIDEO_EXTENSIONS
+from wallora.video_sequence import HOLD_MARKER
 
 MPV_DESKTOP_TITLE = "wallora-desktop-wallpaper"
 MPV_X11_CLASS = "wallora-desktop"
@@ -66,6 +67,8 @@ def _line_is_wallpaper_proc(line: str) -> bool:
     if "wallora.animated_player" in line or "animated_player.py" in line:
         return True
     if PIN_MARKER in line and "wallora.animated" in line:
+        return True
+    if HOLD_MARKER in line and "wallora.animated" in line:
         return True
     if "mpvpaper" in line:
         return True
@@ -167,6 +170,7 @@ class AnimatedWallpaperManager:
         self._proc: Optional[subprocess.Popen] = None
         self._backend: Optional[str] = None
         self._current_path: Optional[Path] = None
+        self._sequence_order: list[str] = []
         atexit.register(self._atexit_cleanup)
 
     # --- public API ---
@@ -177,6 +181,8 @@ class AnimatedWallpaperManager:
         return is_kde() or "kde" in self.desktop or "plasma" in self.desktop
 
     def available_backends(self) -> list[str]:
+        if sys.platform == "win32":
+            return ["win-desktop"]
         backends = []
         if self._is_kde():
             backends.append("plasma-video")
@@ -192,6 +198,8 @@ class AnimatedWallpaperManager:
         return backends
 
     def preferred_backend(self) -> str:
+        if sys.platform == "win32":
+            return "win-desktop"
         # Plasma: native wallpaper plugin (mpv DESKTOP sits behind plasmashell)
         if self._is_kde():
             return "plasma-video"
@@ -215,6 +223,7 @@ class AnimatedWallpaperManager:
             "mpv-desktop": "mpv tapeta (Desktop + pętla)",
             "gtk-player": "GTK tapeta (Desktop)",
             "mpv-window": "mpv (pełny ekran — niezalecane)",
+            "win-desktop": "Pulpit Windows (mpv za ikonami)",
         }
         return labels.get(b, b)
 
@@ -278,10 +287,14 @@ class AnimatedWallpaperManager:
                 self._set_static_poster(poster)
 
         backend = backend or self.preferred_backend()
+        if sys.platform == "win32":
+            backend = "win-desktop"
         ok = False
         msg = ""
 
-        if backend == "mpvpaper":
+        if backend == "win-desktop":
+            ok, msg = self._start_win_desktop(path, mute=mute, loop=loop)
+        elif backend == "mpvpaper":
             ok, msg = self._start_mpvpaper(path, mute=mute, loop=loop)
         elif backend == "xwinwrap+mpv":
             ok, msg = self._start_xwinwrap(path, mute=mute, loop=loop)
@@ -292,7 +305,7 @@ class AnimatedWallpaperManager:
         else:
             ok, msg = self._start_gtk_player(path, mute=mute, loop=loop)
 
-        if not ok:
+        if not ok and sys.platform != "win32":
             for fb in ("mpv-desktop", "gtk-player", "mpv-window", "mpvpaper"):
                 if fb == backend:
                     continue
@@ -331,6 +344,7 @@ class AnimatedWallpaperManager:
                 "mpv-desktop": "mpv Desktop (pętla)",
                 "gtk-player": "GTK Desktop",
                 "mpv-window": "mpv fullscreen",
+                "win-desktop": "pulpit Windows",
             }.get(backend, backend)
             return True, f"Animowana tapeta ustawiona ({label})"
         return False, msg or "Nie udało się uruchomić animowanej tapety"
@@ -345,6 +359,9 @@ class AnimatedWallpaperManager:
             state = self._fallback_state()
         if not state or not state.get("path"):
             return False, "Brak zapisanej animowanej tapety do przywrócenia"
+
+        if state.get("mode") == "sequence":
+            return self._restore_sequence(state)
 
         backend = state.get("backend")
         if backend in (None, "auto"):
@@ -508,8 +525,197 @@ class AnimatedWallpaperManager:
             self._disable_restore_autostart()
         self._backend = None
         self._current_path = None
+        self._sequence_order = []
+        try:
+            sock = self._sequence_socket()
+            if sock.exists():
+                sock.unlink()
+        except OSError:
+            pass
         # True if we killed a process or cleared saved restore state
         return stopped or (had_persist if cancel_restore else stopped)
+
+    def can_smooth_sequence(self) -> bool:
+        """One mpv window can advance a video list without a wallpaper fade."""
+        if sys.platform == "win32" or self._is_kde():
+            return False
+        if self.preferred_backend() in (
+            "mpvpaper", "xwinwrap+mpv", "plasma-video", "win-desktop",
+        ):
+            return False
+        return bool(shutil.which("mpv") and os.environ.get("DISPLAY"))
+
+    def start_sequence(
+        self,
+        paths: list[str],
+        *,
+        mute: bool = True,
+        random_order: bool = False,
+    ) -> tuple[bool, str]:
+        """Play each video once, then the next, in one desktop window.
+
+        Does not write a poster, so GNOME does not fade between clips.
+        """
+        from wallora.video_sequence import order_paths
+
+        files: list[str] = []
+        for raw in paths:
+            path = Path(raw).expanduser()
+            if path.is_file():
+                files.append(str(path.resolve()))
+        files = order_paths(files, random_order=random_order)
+        if not files:
+            return False, "Brak filmów do odtworzenia"
+
+        self.stop(cancel_restore=False)
+        ok, msg = self._start_embedded(
+            files, mute=mute, loop_file=False, loop_playlist=True,
+        )
+        if not ok:
+            return False, msg or "Nie udało się uruchomić playlisty wideo"
+        if not self._embedded_window_ok():
+            self.stop(cancel_restore=False)
+            return False, "Okno tapety nie weszło na warstwę pulpitu"
+
+        self._sequence_order = files
+        self._current_path = Path(files[0])
+        self._backend = "mpv-desktop"
+        self._write_state({
+            "path": files[0],
+            "paths": files,
+            "mode": "sequence",
+            "backend": "mpv-desktop",
+            "mute": mute,
+            "loop": False,
+            "set_poster": False,
+        })
+        self._enable_restore_autostart()
+        return True, f"Playlista wideo: {len(files)}, każdy film raz"
+
+    def _restore_sequence(self, state: dict) -> tuple[bool, str]:
+        paths = [
+            p for p in (state.get("paths") or [])
+            if Path(str(p)).expanduser().exists()
+        ]
+        if not paths:
+            return False, "Brak filmów playlisty do przywrócenia"
+        if self._player_visible_on_display() and self.is_active():
+            self._sequence_order = [str(Path(p).expanduser().resolve()) for p in paths]
+            self._enable_restore_autostart()
+            return True, "Playlista wideo już działa"
+        return self.start_sequence(
+            paths,
+            mute=bool(state.get("mute", True)),
+            random_order=False,
+        )
+
+    def sequence_running(self) -> bool:
+        state = self._read_state() or {}
+        if state.get("mode") != "sequence":
+            return False
+        return self.is_active()
+
+    def stop_sequence(self) -> bool:
+        """Stop a video playlist. A single looping wallpaper is left alone."""
+        state = self._read_state() or {}
+        if state.get("mode") != "sequence" and not self._sequence_order:
+            return False
+        return self.stop(cancel_restore=True)
+
+    def _sequence_socket(self) -> Path:
+        return Path(GLib.get_user_cache_dir()) / "wallora" / "mpv-sequence.sock"
+
+    def _sequence_order_now(self) -> list[str]:
+        if self._sequence_order:
+            return list(self._sequence_order)
+        state = self._read_state() or {}
+        return [str(p) for p in (state.get("paths") or []) if p]
+
+    def _ipc(self, command: list) -> Optional[dict]:
+        from wallora.video_sequence import mpv_ipc_call
+
+        return mpv_ipc_call(self._sequence_socket(), command)
+
+    def sequence_status(self) -> Optional[dict]:
+        if not self.sequence_running():
+            return None
+        pos = self._ipc(["get_property", "playlist-pos"])
+        count = self._ipc(["get_property", "playlist-count"])
+        pause = self._ipc(["get_property", "pause"])
+        path = self._ipc(["get_property", "path"])
+
+        def data(reply):
+            if not reply or reply.get("error") != "success":
+                return None
+            return reply.get("data")
+
+        try:
+            index = int(data(pos))
+        except (TypeError, ValueError):
+            index = 0
+        try:
+            length = int(data(count))
+        except (TypeError, ValueError):
+            length = len(self._sequence_order_now())
+        shown = (index + 1) if length else 0
+        if length:
+            shown = min(max(shown, 1), length)
+        return {
+            "pos": shown,
+            "length": length,
+            "paused": bool(data(pause)),
+            "path": data(path) or "",
+        }
+
+    def sequence_set_paused(self, paused: bool) -> bool:
+        reply = self._ipc(["set_property", "pause", bool(paused)])
+        return bool(reply and reply.get("error") == "success")
+
+    def sequence_toggle_pause(self) -> Optional[bool]:
+        status = self.sequence_status()
+        if not status:
+            return None
+        nxt = not bool(status.get("paused"))
+        if not self.sequence_set_paused(nxt):
+            return None
+        return nxt
+
+    def sequence_next(self) -> bool:
+        reply = self._ipc(["playlist-next", "force"])
+        return bool(reply and reply.get("error") == "success")
+
+    def sequence_prev(self) -> bool:
+        reply = self._ipc(["playlist-prev", "force"])
+        return bool(reply and reply.get("error") == "success")
+
+    def replace_sequence(self, paths: list[str], *, random_order: bool) -> bool:
+        """Swap the list inside the running player. The window stays."""
+        if not self.sequence_running():
+            return False
+        from wallora.video_sequence import order_paths, write_playlist_m3u
+
+        files: list[str] = []
+        for raw in paths:
+            path = Path(raw).expanduser()
+            if path.is_file():
+                files.append(str(path.resolve()))
+        files = order_paths(files, random_order=random_order)
+        if not files:
+            return False
+        if files == self._sequence_order_now():
+            return True
+        m3u = Path(GLib.get_user_cache_dir()) / "wallora" / "sequence.m3u"
+        write_playlist_m3u(files, m3u)
+        reply = self._ipc(["loadlist", str(m3u), "replace"])
+        if not reply or reply.get("error") != "success":
+            return False
+        self._sequence_order = files
+        state = dict(self._read_state() or {})
+        state["paths"] = files
+        state["path"] = files[0]
+        state["mode"] = "sequence"
+        self._write_state(state)
+        return True
 
     # --- autostart (survive reboot) ---
 
@@ -582,13 +788,20 @@ class AnimatedWallpaperManager:
         except OSError:
             pass
         try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=log_f,
-                stderr=log_f,
-                start_new_session=True,
-                env=env,
-            )
+            popen_kwargs: dict = {
+                "stdout": log_f,
+                "stderr": log_f,
+                "env": env,
+            }
+            if sys.platform == "win32":
+                # start_new_session calls setsid(), which Windows rejects.
+                # CREATE_NO_WINDOW keeps mpv off the taskbar console.
+                popen_kwargs["creationflags"] = (
+                    subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as exc:
             return False, f"{backend}: {exc}"
         self._write_pid(self._proc.pid)
@@ -615,6 +828,40 @@ class AnimatedWallpaperManager:
             return False, f"{backend} zakończył się od razu:\n{snippet}"
         self._backend = backend
         return True, backend
+
+    def _start_win_desktop(self, path: Path, mute: bool, loop: bool) -> tuple[bool, str]:
+        """Draw the video into the WorkerW window behind the desktop icons."""
+        from wallora.win32desk import find_mpv, find_wallpaper_window
+
+        mpv = find_mpv()
+        if not mpv:
+            return False, (
+                "Brak mpv. W PowerShellu uruchom windows\\zainstaluj.ps1 "
+                "i ustaw animację jeszcze raz."
+            )
+        hwnd = find_wallpaper_window()
+        if not hwnd:
+            return False, "Windows nie udostępnił okna pulpitu."
+        cmd = [
+            mpv,
+            f"--wid={int(hwnd)}",
+            f"--title={MPV_DESKTOP_TITLE}",
+            "--no-border",
+            "--panscan=1.0",
+            "--loop-file=inf" if loop else "--loop-file=no",
+            "--hwdec=auto",
+            "--vo=gpu",
+            "--gpu-context=d3d11",
+            "--force-window=yes",
+            "--no-osc",
+            "--no-input-default-bindings",
+            "--cursor-autohide=no",
+            "--really-quiet",
+        ]
+        if mute:
+            cmd.append("--no-audio")
+        cmd.append(str(path))
+        return self._popen_and_check(cmd, log_name="mpv.log", backend="win-desktop")
 
     @staticmethod
     def _x11_window_ids_by_title(title: str) -> list[str]:
@@ -781,17 +1028,19 @@ class AnimatedWallpaperManager:
                 )
 
             send_state(atom("_NET_WM_STATE_SKIP_TASKBAR"), atom("_NET_WM_STATE_SKIP_PAGER"))
-            send_state(atom("_NET_WM_STATE_BELOW"), atom("_NET_WM_STATE_STICKY"))
+            send_state(atom("_NET_WM_STATE_STICKY"))
             # mpv maps as a normal app first; clear urgency so GNOME
             # does not treat the wallpaper as "needs attention".
+            # Also drop BELOW: Mutter ranks it above TYPE_DESKTOP, which
+            # covers the desktop-icon window.
             ev = XClientMessageEvent()
             ev.type = ClientMessage
             ev.window = xid
             ev.message_type = net_state
             ev.format = 32
             ev.data[0] = 0  # _NET_WM_STATE_REMOVE
-            ev.data[1] = atom("_NET_WM_STATE_DEMANDS_ATTENTION")
-            ev.data[2] = 0
+            ev.data[1] = atom("_NET_WM_STATE_BELOW")
+            ev.data[2] = atom("_NET_WM_STATE_DEMANDS_ATTENTION")
             ev.data[3] = 1
             ev.data[4] = 0
             x11.XSendEvent(
@@ -810,14 +1059,13 @@ class AnimatedWallpaperManager:
     def _x11_apply_desktop_hints(cls, wid: str) -> bool:
         if not shutil.which("xprop"):
             return False
-        # DESKTOP + BELOW is the layer that actually shows over GNOME's
-        # wallpaper. A NORMAL+maximized window (tried in 0.2.16) made mpv
-        # a zombie and hid even wallpapers that used to work.
+        # TYPE_DESKTOP keeps the player on the desktop layer, under icons
+        # and over the still wallpaper. BELOW would lift it above the icons.
+        # A NORMAL+maximized window (tried in 0.2.16) made mpv a zombie.
+        from wallora.video_sequence import DESKTOP_NET_WM_STATES
+
         wtype = "_NET_WM_WINDOW_TYPE_DESKTOP"
-        state = (
-            "_NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, "
-            "_NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER"
-        )
+        state = ", ".join(DESKTOP_NET_WM_STATES)
         cmds = [
             [
                 "xprop", "-id", wid,
@@ -973,12 +1221,67 @@ class AnimatedWallpaperManager:
         except Exception as e:
             return False, f"xwinwrap: {e}"
 
+    def _start_embedded(
+        self,
+        paths: list[str],
+        *,
+        mute: bool,
+        loop_file: bool,
+        loop_playlist: bool,
+    ) -> tuple[bool, str]:
+        """mpv --wid into a window that is already a desktop window."""
+        from wallora.video_sequence import HOLD_MARKER, write_playlist_m3u
+
+        if not shutil.which("mpv"):
+            return False, "mpv nie jest zainstalowany (pacman -S mpv)"
+        if not os.environ.get("DISPLAY"):
+            return False, "Brak DISPLAY (X11/XWayland)"
+        cache = Path(GLib.get_user_cache_dir()) / "wallora"
+        cache.mkdir(parents=True, exist_ok=True)
+        sock = self._sequence_socket()
+        try:
+            if sock.exists():
+                sock.unlink()
+        except OSError:
+            pass
+        write_playlist_m3u(paths, cache / "sequence.m3u")
+        src_root = str(Path(__file__).resolve().parent.parent)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = src_root + os.pathsep + env.get("PYTHONPATH", "")
+        env.pop("WAYLAND_DISPLAY", None)
+        env["GDK_BACKEND"] = "x11"
+        cmd = [
+            sys.executable, "-m", "wallora.animated",
+            HOLD_MARKER,
+            str(cache / "sequence.m3u"),
+            str(sock),
+            "1" if mute else "0",
+            "inf" if loop_file else "no",
+            "inf" if loop_playlist else "no",
+        ]
+        return self._popen_and_check(
+            cmd, env=env, log_name="desktop_hold.log", backend="mpv-desktop",
+        )
+
+    def _embedded_window_ok(self) -> bool:
+        if self._wait_until_desktop_window(MPV_DESKTOP_TITLE, timeout=2.5):
+            return True
+        return bool(self._x11_window_ids_by_title(MPV_DESKTOP_TITLE))
+
     def _start_mpv_desktop(self, path: Path, mute: bool, loop: bool) -> tuple[bool, str]:
         """mpv as X11/XWayland DESKTOP window with reliable infinite loop."""
         if not shutil.which("mpv"):
             return False, "mpv nie jest zainstalowany (pacman -S mpv)"
         if not os.environ.get("DISPLAY"):
             return False, "Brak DISPLAY (X11/XWayland)"
+
+        embedded_ok, embedded_msg = self._start_embedded(
+            [str(path)], mute=mute, loop_file=loop, loop_playlist=False,
+        )
+        if embedded_ok and self._embedded_window_ok():
+            return True, embedded_msg
+        if embedded_ok or self._proc is not None or self._read_pid():
+            self.stop(cancel_restore=False)
 
         title = MPV_DESKTOP_TITLE
         cmd = [
@@ -1137,6 +1440,11 @@ class AnimatedWallpaperManager:
             pass
 
     def _pid_alive(self, pid: int) -> bool:
+        if sys.platform == "win32":
+            # os.kill(pid, 0) on Windows calls TerminateProcess.
+            from wallora.win32desk import pid_is_mpv
+
+            return pid_is_mpv(pid)
         try:
             os.kill(pid, 0)
         except OSError:
@@ -1220,6 +1528,7 @@ class AnimatedWallpaperManager:
             "animated_player.py",
             "mpvpaper",
             "xwinwrap",
+            HOLD_MARKER,
         )
         return any(marker in cmd for marker in markers)
 
@@ -1300,10 +1609,27 @@ def log_restore(msg: str) -> None:
 
 
 def acquire_restore_lock():
-    """Non-blocking lock so desktop autostart + systemd do not start two players."""
+    """Non-blocking lock so two autostart paths do not start two players."""
+    RESTORE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import msvcrt
+
+        fh = open(RESTORE_LOCK, "a+b")
+        fh.seek(0)
+        if fh.read(1) != b"1":
+            fh.seek(0)
+            fh.write(b"1")
+            fh.flush()
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            fh.close()
+            return None
+        return fh
+
     import fcntl
 
-    RESTORE_LOCK.parent.mkdir(parents=True, exist_ok=True)
     fh = open(RESTORE_LOCK, "a+", encoding="utf-8")
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1359,6 +1685,17 @@ def maintain_x11_desktop_window(title: str, duration: float = 90.0) -> bool:
 
 def _cli(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == HOLD_MARKER:
+        from wallora.video_sequence import hold_desktop
+
+        if len(argv) < 6:
+            print(
+                "Usage: python -m wallora.animated --hold-desktop "
+                "PLAYLIST SOCKET MUTE LOOP_FILE LOOP_PLAYLIST",
+                file=sys.stderr,
+            )
+            return 2
+        return hold_desktop(*argv[1:6])
     if argv and argv[0] == PIN_MARKER:
         title = argv[1] if len(argv) > 1 else MPV_DESKTOP_TITLE
         try:

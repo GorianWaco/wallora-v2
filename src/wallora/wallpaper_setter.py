@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -75,6 +76,8 @@ class WallpaperSetter:
         self._last_set_path: Optional[Path] = None
 
     def get_backend_name(self) -> str:
+        if sys.platform == "win32":
+            return "Windows"
         if "gnome" in self.desktop or "unity" in self.desktop:
             return "GNOME"
         elif "kde" in self.desktop or "plasma" in self.desktop:
@@ -114,6 +117,15 @@ class WallpaperSetter:
         if not image_path.exists():
             print(f"Wallpaper file does not exist: {image_path}")
             return False
+
+        if sys.platform == "win32":
+            from wallora.win32desk import set_desktop_wallpaper
+
+            if stop_animated:
+                self._stop_animated_if_running()
+            ok = set_desktop_wallpaper(image_path, scaling)
+            _wallpaper_log(f"set windows ok={ok} src={image_path} scaling={scaling}")
+            return ok
 
         success = False
         backend = self.get_backend_name()
@@ -441,6 +453,11 @@ class WallpaperSetter:
 
     def get_current_wallpaper_path(self) -> Optional[Path]:
         """Best effort detection of current wallpaper."""
+        if sys.platform == "win32":
+            from wallora.win32desk import current_wallpaper_path
+
+            return current_wallpaper_path()
+
         # GNOME
         if "gnome" in self.desktop or "cinnamon" in self.desktop:
             uri = self._gsettings_get("org.gnome.desktop.background", "picture-uri")

@@ -1,6 +1,7 @@
 """Main window for Wallora — advanced wallpaper manager."""
 from __future__ import annotations
 
+import sys
 import threading
 
 import gi
@@ -14,26 +15,46 @@ from typing import Optional
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk
 
+from wallora.adjustments import coerce
 from wallora.animated import AnimatedWallpaperManager
 from wallora.config import Config
+from wallora.correction import CorrectionWindow
 from wallora.favorites_vault import FavoritesVault
 from wallora.library import Library
+from wallora.login_background import clear_login_wallpaper, set_login_wallpaper
 from wallora.models import WallpaperItem
+from wallora.playlist import normalize_name
 from wallora.processor import ImageProcessor
 from wallora.slideshow import Slideshow
 from wallora.utils import SUPPORTED_EXTENSIONS, format_duration
+from wallora.video_sequence import collect_playlist_paths
 from wallora.wallpaper_setter import WallpaperSetter
+
+
+def _tapety(count: int) -> str:
+    if count == 1:
+        return "1 tapeta"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return f"{count} tapety"
+    return f"{count} tapet"
+
+
+def _short_name(name: str, limit: int = 16) -> str:
+    if len(name) <= limit:
+        return name
+    return name[: limit - 1] + "…"
 
 
 class WalloraWindow(Adw.ApplicationWindow):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.set_title("Wallora 2 — animowane tapety")
+        self.set_title("Wallora 3 — animowane tapety")
         self.set_default_size(1280, 820)
 
         self.connect("destroy", self._on_destroy)
 
         self.config = Config()
+        self._login_busy = False
         self.library = Library(self.config)
         self.processor = ImageProcessor()
         self.setter = WallpaperSetter()
@@ -44,13 +65,20 @@ class WalloraWindow(Adw.ApplicationWindow):
         self._vault_folder_row: Optional[Adw.ActionRow] = None
 
         self._current_item: Optional[WallpaperItem] = None
-        self._current_adjustments = self.config.get("adjustments", {}).copy()
+        self._current_adjustments = coerce(self.config.get("adjustments", {}))
         self._current_scaling = self.config.get("default_scaling", "fit")
+        self._corr: Optional[CorrectionWindow] = None
+        self._corr_preview_src = 0
         self._preview_video: Optional[Gtk.Video] = None
         self._preview_media = None
 
         self._thumbnails: dict[str, Gtk.Picture] = {}
         self._list_rows: dict[str, Gtk.ListBoxRow] = {}
+        self._ss_ui_lock = False
+        self._slideshow_held = False
+        self._slideshow_after_scan = False
+        self._seq_poll_id = 0
+        self._playlist_missing: set[str] = set()
 
         # Default scaling options (populated in _build_ui)
         self._scaling_options = [
@@ -97,6 +125,11 @@ class WalloraWindow(Adw.ApplicationWindow):
         menu_btn.set_menu_model(menu)
         header.pack_end(menu_btn)
 
+        corr_header = Gtk.Button(icon_name="color-select-symbolic")
+        corr_header.set_tooltip_text("Korekcja obrazu")
+        corr_header.connect("clicked", self._open_correction)
+        header.pack_end(corr_header)
+
         add_btn = Gtk.Button(label="Dodaj folder", icon_name="folder-new-symbolic")
         add_btn.connect("clicked", self._on_add_folder)
         header.pack_start(add_btn)
@@ -109,7 +142,7 @@ class WalloraWindow(Adw.ApplicationWindow):
 
         # Split view: sidebar + main content
         self.split = Adw.OverlaySplitView()
-        self.split.set_sidebar_width_fraction(0.33)  # wider sidebar so long sliders + spinbuttons fit comfortably
+        self.split.set_sidebar_width_fraction(0.26)
         toolbar.set_content(self.split)
 
         # === SIDEBAR ===
@@ -159,111 +192,42 @@ class WalloraWindow(Adw.ApplicationWindow):
         self.filter_fav = Gtk.ToggleButton(label="Ulubione ⭐")
         self.filter_recent = Gtk.ToggleButton(label="Ostatnie")
         self.filter_animated = Gtk.ToggleButton(label="Animowane 🎬")
+        self.filter_playlist = Gtk.ToggleButton(label="Playlist")
+        self.filter_playlist.set_tooltip_text(
+            "Otwarta playlista. Nazwę, zapis i wczytanie masz poniżej."
+        )
 
         self.filter_all.connect("toggled", lambda b: self._refresh_grid() if b.get_active() else None)
         self.filter_fav.connect("toggled", lambda b: self._refresh_grid() if b.get_active() else None)
         self.filter_recent.connect("toggled", lambda b: self._refresh_grid() if b.get_active() else None)
         self.filter_animated.connect("toggled", lambda b: self._refresh_grid() if b.get_active() else None)
+        self.filter_playlist.connect("toggled", lambda b: self._refresh_grid() if b.get_active() else None)
 
         # Make them radio-like
         self.filter_all.set_group(self.filter_fav)
         self.filter_recent.set_group(self.filter_fav)
         self.filter_animated.set_group(self.filter_fav)
+        self.filter_playlist.set_group(self.filter_fav)
 
         fb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         fb.append(self.filter_all)
         fb.append(self.filter_fav)
         fb.append(self.filter_recent)
         fb.append(self.filter_animated)
+        fb.append(self.filter_playlist)
         sidebar.append(fb)
 
-        # Korekcja obrazu - under filters on the left as requested
-        Gtk.Separator().set_margin_top(12)
+        self._build_playlist_library(sidebar)
+
         sidebar.append(Gtk.Separator())
 
-        corr_label = Gtk.Label(label="Korekcja obrazu", xalign=0, margin_top=8)
-        corr_label.add_css_class("heading")
-        sidebar.append(corr_label)
-
-        corr_scroll = Gtk.ScrolledWindow()
-        corr_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        corr_scroll.set_vexpand(True)
-
-        corr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        corr_scroll.set_child(corr_box)
-
-        self.sliders = {}
-        adjustments = [
-            ("brightness", "Jasność", 0.5, 1.5, 0.01),
-            ("contrast", "Kontrast", 0.5, 1.8, 0.01),
-            ("saturation", "Nasycenie", 0.0, 2.0, 0.01),
-            ("hue", "Odcień", -180, 180, 5),
-            ("gamma", "Gamma", 0.2, 3.0, 0.05),
-            ("sharpness", "Wyostrzenie", 0.0, 2.5, 0.05),
-            ("temperature", "Ciepło barw", -80, 80, 1),
-            ("blur", "Rozmycie", 0.0, 8.0, 0.1),
-            ("vignette", "Winieta", 0.0, 1.0, 0.05),
-            ("edge_blur", "Rozmycie krawędzi", 0.0, 40.0, 1.0),
-            ("edge_tint", "Kolor rozmytych krawędzi", -100, 100, 5),
-            ("bg_blur", "Rozmycie tła", 0.0, 1.0, 0.01),
-            ("bg_expand", "Rozszerzenie tła", 0.0, 0.8, 0.01),
-            ("bg_fade", "Miejsce startu rozmycia tła", 0.0, 0.4, 0.01),
-        ]
-
-        for key, label, lo, hi, step in adjustments:
-            # Each correction: name on top, long slider + editable value
-            item_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-
-            lbl = Gtk.Label(label=label, xalign=0)
-
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-
-            if key in ("temperature", "hue", "vignette", "edge_tint", "edge_blur"):
-                default = self._current_adjustments.get(key, 0)
-            elif key == "bg_fade":
-                default = self._current_adjustments.get(key, 0.1)
-            elif key in ("gamma", "bg_blur", "bg_expand"):
-                default = self._current_adjustments.get(key, 1.0 if key == "gamma" else 0.5 if key == "bg_blur" else 0.0)
-            else:
-                default = self._current_adjustments.get(key, 1.0)
-
-            adj = Gtk.Adjustment(
-                value=default,
-                lower=lo,
-                upper=hi,
-                step_increment=step,
-                page_increment=step * 10
-            )
-
-            scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
-            scale.set_hexpand(True)
-            scale.set_draw_value(True)
-            scale.set_value_pos(Gtk.PositionType.RIGHT)
-            scale.set_size_request(340, -1)   # even longer sliders (roughly doubled effective length)
-            scale.connect("value-changed", self._on_adjustment_changed, key)
-
-            digits = 2 if step < 1 else 0
-            spin = Gtk.SpinButton(adjustment=adj, climb_rate=0.1, digits=digits)
-            spin.set_width_chars(6)
-            spin.set_numeric(True)
-
-            hbox.append(scale)
-            hbox.append(spin)
-
-            item_box.append(lbl)
-            item_box.append(hbox)
-            corr_box.append(item_box)
-            self.sliders[key] = scale
-
-        # Quick buttons for corrections
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, margin_top=8)
-        reset_btn = Gtk.Button(label="Przywróć oryginalne", icon_name="edit-undo-symbolic")
-        reset_btn.set_tooltip_text("Przywróć wszystkie ustawienia korekcji obrazu do wartości oryginalnych")
-        reset_btn.connect("clicked", self._on_reset_adjustments)
-        btn_box.append(reset_btn)
-        corr_box.append(btn_box)
-
-        sidebar.append(corr_scroll)
+        corr_open = Gtk.Button(label="Korekcja obrazu", icon_name="color-select-symbolic")
+        corr_open.set_tooltip_text(
+            "Jasność, kolor, ostrość i rozmyte boki w osobnym oknie z podglądem"
+        )
+        corr_open.set_margin_top(8)
+        corr_open.connect("clicked", self._open_correction)
+        sidebar.append(corr_open)
 
         # Backend info
         info = Gtk.Label(
@@ -282,7 +246,11 @@ class WalloraWindow(Adw.ApplicationWindow):
         stop_anim_btn.set_margin_top(8)
         sidebar.append(stop_anim_btn)
 
-        self.split.set_sidebar(sidebar)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_child(sidebar)
+        self.split.set_sidebar(scroll)
 
         # === MAIN CONTENT ===
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -327,7 +295,7 @@ class WalloraWindow(Adw.ApplicationWindow):
         self.ss_interval_spin.connect("value-changed", self._on_quick_interval_changed)
         min_l = Gtk.Label(label="min")
         gear = Gtk.Button(icon_name="preferences-system-symbolic")
-        gear.set_tooltip_text("Więcej ustawień zmiany tapet (źródło, losowość, presety)")
+        gear.set_tooltip_text("Interwał, presety i unikanie powtórek")
         gear.connect("clicked", self._show_interval_popover)
 
         controls.append(int_label)
@@ -335,7 +303,7 @@ class WalloraWindow(Adw.ApplicationWindow):
         controls.append(min_l)
         controls.append(gear)
 
-        hint = Gtk.Label(label="→ Wybierz obraz po lewej, edytuj i kliknij duży przycisk pod podglądem")
+        hint = Gtk.Label(label="Korekcja obrazu jest w osobnym oknie")
         hint.add_css_class("dim-label")
         hint.set_margin_start(16)
         controls.append(hint)
@@ -344,6 +312,26 @@ class WalloraWindow(Adw.ApplicationWindow):
         controls.append(Gtk.Box(hexpand=True))
 
         # === SLIDESHOW CONTROLS (much richer) ===
+        self._ss_source_ids = ("all", "favorites", "recent", "playlist")
+        self._ss_source_labels = ("Wszystkie", "Ulubione", "Ostatnie", "Playlista")
+        self.ss_source = Gtk.DropDown.new_from_strings(list(self._ss_source_labels))
+        self.ss_source.set_tooltip_text(
+            "Skąd brać tapety. Playlista to otwarta lista — "
+            "nazwę i zapis masz w sekcji Playlisty."
+        )
+        self.ss_mode = Gtk.DropDown.new_from_strings(["Po kolei", "Losowo"])
+        self.ss_mode.set_tooltip_text(
+            "Po kolei trzyma kolejność playlisty albo biblioteki. "
+            "Losowo przechodzi całą listę bez powtórki, potem tasuje od nowa."
+        )
+        self._ss_ui_lock = True
+        self._sync_slideshow_controls()
+        self._ss_ui_lock = False
+        self.ss_source.connect("notify::selected", self._on_ss_source_changed)
+        self.ss_mode.connect("notify::selected", self._on_ss_mode_changed)
+        controls.append(self.ss_source)
+        controls.append(self.ss_mode)
+
         self.slideshow_toggle = Gtk.ToggleButton(label="Automatyczna zmiana", icon_name="media-playlist-repeat-symbolic")
         self.slideshow_toggle.connect("toggled", self._on_slideshow_toggled)
         controls.append(self.slideshow_toggle)
@@ -481,6 +469,33 @@ class WalloraWindow(Adw.ApplicationWindow):
         apply_raw_btn.connect("clicked", self._on_apply_raw_clicked)
         secondary_box.append(apply_raw_btn)
 
+        self.login_btn = Gtk.Button(
+            label="Na ekran blokady" if sys.platform == "win32" else "Na ekran logowania"
+        )
+        if sys.platform == "win32":
+            self.login_btn.set_tooltip_text(
+                "Statyczny obraz ekranu blokady (Win+L), inny niż pulpit. "
+                "Film zostaje jedną klatką. Nie prosi o hasło administratora."
+            )
+        else:
+            self.login_btn.set_tooltip_text(
+                "Statyczny obraz na ekranie GDM, inny niż pulpit. "
+                "Film zostaje jedną klatką. Zapis prosi o klucz FIDO. "
+                "Widać go po wylogowaniu."
+            )
+        self.login_btn.connect("clicked", self._on_set_login_clicked)
+        self.login_btn.set_sensitive(False)
+        secondary_box.append(self.login_btn)
+
+        self.playlist_btn = Gtk.Button(label="Do playlisty")
+        self.playlist_btn.set_tooltip_text(
+            "Dodaje tapetę do otwartej playlisty. "
+            "Nazwę i zapis ustawisz w sekcji Playlisty."
+        )
+        self.playlist_btn.connect("clicked", self._on_playlist_button)
+        self.playlist_btn.set_sensitive(False)
+        secondary_box.append(self.playlist_btn)
+
         self.save_fav_btn = Gtk.Button(label="Zapisz kopię ulubionej…")
         self.save_fav_btn.set_tooltip_text(
             "Kopiuje wybraną tapetę do folderu poza systemem "
@@ -534,23 +549,20 @@ class WalloraWindow(Adw.ApplicationWindow):
         self.scale_combo.set_selected(idx)
         self._current_scaling = scaling
 
-        # Restore adjustments
-        self._current_adjustments = self.config.get("adjustments", self._current_adjustments).copy()
-        for k, scale in self.sliders.items():
-            if k in ("temperature", "hue", "vignette", "edge_tint", "edge_blur"):
-                val = self._current_adjustments.get(k, 0)
-            elif k == "bg_fade":
-                val = self._current_adjustments.get(k, 0.1)
-            elif k in ("gamma", "bg_blur", "bg_expand"):
-                val = self._current_adjustments.get(k, 1.0 if k == "gamma" else 0.5 if k == "bg_blur" else 0.0)
-            else:
-                val = self._current_adjustments.get(k, 1.0)
-            scale.set_value(val)
+        self._current_adjustments = coerce(self.config.get("adjustments", {}))
 
         # Initial interval widgets
         self._refresh_interval_controls()
+        if hasattr(self, "pl_name"):
+            self.pl_name.set_text(self.config.open_playlist_name())
+            self._refresh_playlist_library_ui(select=self.config.open_playlist_name() or None)
+        else:
+            self._refresh_playlist_filter_label()
 
     def save_state(self):
+        if self._corr_preview_src:
+            GLib.source_remove(self._corr_preview_src)
+            self._corr_preview_src = 0
         w, h = self.get_default_size()
         self.config.set("window_width", w)
         self.config.set("window_height", h)
@@ -559,7 +571,11 @@ class WalloraWindow(Adw.ApplicationWindow):
 
     def _on_close(self, *args):
         self.save_state()
-        if not self.slideshow.is_running:
+        if (
+            not self.slideshow.is_running
+            and not self._slideshow_held
+            and not self.animated.sequence_running()
+        ):
             return False
 
         # Ask user whether to keep automatic changing running in background
@@ -586,13 +602,16 @@ class WalloraWindow(Adw.ApplicationWindow):
         else:
             # Stop slideshow and actually close the window
             self.slideshow.stop()
-            app = self.get_application()
-            if app:
-                app.release()
+            self._disarm_sequence_poll()
+            self.animated.stop_sequence()
+            self._release_slideshow()
             GLib.idle_add(self.close)
 
     def _on_destroy(self, *args):
         """Clean up app reference when window is really destroyed."""
+        if self._corr is not None:
+            self._corr.destroy()
+            self._corr = None
         app = self.get_application()
         if app:
             app.window = None
@@ -777,6 +796,10 @@ class WalloraWindow(Adw.ApplicationWindow):
 
     def _on_scan_finished(self, items):
         self._refresh_grid()
+        pending = self._slideshow_after_scan and self.config.get("slideshow.enabled")
+        self._slideshow_after_scan = False
+        if pending:
+            GLib.idle_add(self._start_slideshow_from_config)
 
     def _refresh_grid(self):
         # Remove all rows from vertical list
@@ -790,21 +813,35 @@ class WalloraWindow(Adw.ApplicationWindow):
         only_fav = self.filter_fav.get_active()
         only_recent = self.filter_recent.get_active()
         only_animated = self.filter_animated.get_active()
+        only_playlist = self.filter_playlist.get_active()
 
-        items = self.library.get_filtered(search, only_favorites=only_fav, only_recent=only_recent)
-        if only_animated:
-            items = [i for i in items if i.is_animated]
+        if only_playlist:
+            items = self._playlist_entries(search)
+        else:
+            self._playlist_missing = set()
+            items = self.library.get_filtered(search, only_favorites=only_fav, only_recent=only_recent)
+            if only_animated:
+                items = [i for i in items if i.is_animated]
 
-        for item in items:
-            row = self._create_list_row(item)
+        for index, item in enumerate(items):
+            row = self._create_list_row(
+                item,
+                playlist_pos=index if only_playlist else None,
+                playlist_len=len(items) if only_playlist else 0,
+            )
             self.thumbnail_list.append(row)
             self._list_rows[str(item.path)] = row
 
         n_anim = sum(1 for i in items if i.is_animated)
-        if n_anim:
-            self.count_label.set_text(f"{len(items)} tapet ({n_anim} animowanych)")
+        if only_playlist:
+            name = self.config.open_playlist_name()
+            label = f"{name}: {len(items)}" if name else f"{len(items)} na playliście"
+        elif n_anim:
+            label = f"{len(items)} tapet ({n_anim} animowanych)"
         else:
-            self.count_label.set_text(f"{len(items)} tapet")
+            label = f"{len(items)} tapet"
+        self.count_label.set_text(label)
+        self._refresh_playlist_filter_label()
 
         # Re-select current item if still in list (after filter/search change)
         # or select first one so that apply button is enabled
@@ -819,7 +856,52 @@ class WalloraWindow(Adw.ApplicationWindow):
             if first_row:
                 self.thumbnail_list.select_row(first_row)
 
-    def _create_list_row(self, item: WallpaperItem) -> Gtk.ListBoxRow:
+    def _playlist_entries(self, search: str) -> list[WallpaperItem]:
+        """Playlist order. Files missing from disk stay visible so they can be removed."""
+        by_path = {str(i.path): i for i in self.library.items}
+        needle = search.lower()
+        self._playlist_missing = set()
+        out: list[WallpaperItem] = []
+        for raw in self.config.playlist_items():
+            item = by_path.get(raw)
+            path = Path(raw)
+            if item is None:
+                item = WallpaperItem(
+                    path=path,
+                    is_favorite=self.config.is_favorite(raw),
+                )
+                if not path.is_file():
+                    self._playlist_missing.add(raw)
+            if needle and needle not in item.name.lower() and needle not in raw.lower():
+                continue
+            out.append(item)
+        return out
+
+    def _refresh_playlist_filter_label(self):
+        if not hasattr(self, "filter_playlist"):
+            return
+        count = len(self.config.playlist_items())
+        name = self.config.open_playlist_name()
+        if name:
+            short = _short_name(name)
+            self.filter_playlist.set_label(f"{short} ({count})" if count else short)
+            self.filter_playlist.set_tooltip_text(
+                f"Otwarta playlista „{name}”. "
+                "Nazwę, zapis i wczytanie masz poniżej, w sekcji Playlisty."
+            )
+        else:
+            self.filter_playlist.set_label(f"Playlist ({count})" if count else "Playlist")
+            self.filter_playlist.set_tooltip_text(
+                "Otwarta playlista. Nazwę, zapis i wczytanie masz poniżej."
+            )
+        self._refresh_playlist_status()
+
+    def _create_list_row(
+        self,
+        item: WallpaperItem,
+        playlist_pos: Optional[int] = None,
+        playlist_len: int = 0,
+    ) -> Gtk.ListBoxRow:
         row_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         row_box.set_margin_top(6)
         row_box.set_margin_bottom(6)
@@ -849,7 +931,44 @@ class WalloraWindow(Adw.ApplicationWindow):
             badge.set_tooltip_text("Animowana tapeta (wideo/GIF)")
             badge_box.append(badge)
 
-        is_fav = self.config.is_favorite(str(item.path))
+        path = str(item.path)
+        if playlist_pos is not None:
+            up = Gtk.Button(icon_name="go-up-symbolic")
+            up.add_css_class("flat")
+            up.add_css_class("circular")
+            up.set_tooltip_text("Wyżej na playliście")
+            up.set_sensitive(playlist_pos > 0)
+            up.connect("clicked", self._on_playlist_move, item, -1)
+            badge_box.append(up)
+
+            pos_lbl = Gtk.Label(label=str(playlist_pos + 1))
+            pos_lbl.set_width_chars(2)
+            badge_box.append(pos_lbl)
+
+            down = Gtk.Button(icon_name="go-down-symbolic")
+            down.add_css_class("flat")
+            down.add_css_class("circular")
+            down.set_tooltip_text("Niżej na playliście")
+            down.set_sensitive(playlist_pos < playlist_len - 1)
+            down.connect("clicked", self._on_playlist_move, item, 1)
+            badge_box.append(down)
+
+        in_list = self.config.in_playlist(path)
+        list_btn = Gtk.Button(label="♪" if in_list else "+")
+        list_btn.add_css_class("flat")
+        list_btn.add_css_class("circular")
+        if in_list:
+            list_btn.add_css_class("accent")
+        list_btn.set_tooltip_text("Usuń z playlisty" if in_list else "Dodaj do playlisty")
+        list_btn.connect("clicked", self._on_row_playlist_clicked, item)
+        badge_box.append(list_btn)
+
+        if path in self._playlist_missing:
+            missing = Gtk.Label(label="brak pliku")
+            missing.add_css_class("dim-label")
+            badge_box.append(missing)
+
+        is_fav = self.config.is_favorite(path)
         star_btn = Gtk.Button(label="★" if is_fav else "☆")
         star_btn.add_css_class("flat")
         star_btn.add_css_class("circular")
@@ -891,18 +1010,21 @@ class WalloraWindow(Adw.ApplicationWindow):
         kind = "🎬 animacja" if item.is_animated else "🖼️ obraz"
         self.file_label.set_text(f"{kind}  ·  {item.path}")
         self._update_fav_button()
+        self._update_playlist_button()
 
         # Enable action buttons
         self.apply_btn.set_sensitive(True)
         self.fav_btn.set_sensitive(True)
         self.save_fav_btn.set_sensitive(True)
         self.save_btn.set_sensitive(not item.is_animated)
+        self.login_btn.set_sensitive(True)
 
         if item.is_animated:
             self._show_video_preview(item)
             self.status_label.set_text(
                 "Animowana tapeta — korekcja obrazu nie dotyczy wideo. Kliknij „Ustaw jako tapetę”."
             )
+            self._notify_corr_item(item)
             return
 
         self._clear_video_preview()
@@ -911,12 +1033,14 @@ class WalloraWindow(Adw.ApplicationWindow):
         # Load into processor
         try:
             if self.processor.load(item.path):
+                self._notify_corr_item(item)
                 self._update_preview()
         except Exception as e:
             print("Load error:", e)
 
-        # Helpful hint
-        self.status_label.set_text("Suwaki zmieniają podgląd na żywo. Użyj 'Ustaw jako tapetę' lub 'Zapisz jako...'")
+        self.status_label.set_text(
+            "Korekcja jest w osobnym oknie. Potem kliknij „Ustaw jako tapetę”."
+        )
         GLib.timeout_add_seconds(5, lambda: (self.status_label.set_text("") or False))
 
     def _show_video_preview(self, item: WallpaperItem):
@@ -961,6 +1085,45 @@ class WalloraWindow(Adw.ApplicationWindow):
         except Exception:
             pass
 
+    def _preview_target(self) -> tuple[int, int]:
+        width = self.preview_frame.get_allocated_width() or 900
+        height = self.preview_frame.get_allocated_height() or 560
+        if self._corr is not None and self._corr.get_visible():
+            extra_w, extra_h = self._corr.preview_allocation()
+            width = max(width, extra_w)
+            height = max(height, extra_h)
+        # Cap the live render. The wallpaper itself is still full resolution.
+        return max(480, min(int(width), 1400)), max(270, min(int(height), 800))
+
+    def _render_preview_image(self, adjustments: dict):
+        width, height = self._preview_target()
+        if self._current_scaling in ("fit_blur", "center_blur"):
+            return self.processor.process_for_wallpaper(
+                adjustments,
+                scaling=self._current_scaling,
+                target_size=(width, height),
+                multi_monitor=False,
+            )
+        return self.processor.get_preview(
+            adjustments,
+            (int(width * 1.2), int(height * 1.2)),
+            scaling=self._current_scaling,
+        )
+
+    def _texture_from_pil(self, img):
+        import os
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            img.save(tmp.name, "PNG")
+            path = tmp.name
+        try:
+            return Gdk.Texture.new_from_file(Gio.File.new_for_path(path))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def _update_preview(self):
         if not self._current_item:
             return
@@ -970,42 +1133,19 @@ class WalloraWindow(Adw.ApplicationWindow):
             return
 
         try:
-            alloc_w = max(600, self.preview_frame.get_allocated_width() or 900)
-            alloc_h = max(400, self.preview_frame.get_allocated_height() or 600)
-
-            if self._current_scaling in ("fit_blur", "center_blur"):
-                # For blurred-sides modes: generate preview at the widget's size
-                # so it always fills the preview height (no black bars top/bottom in UI).
-                # Blur only on sides if source aspect differs.
-                preview_img = self.processor.process_for_wallpaper(
-                    self._current_adjustments,
-                    scaling=self._current_scaling,
-                    target_size=(alloc_w, alloc_h),
-                    multi_monitor=False
-                )
-            else:
-                # Normal modes: generate larger for quality
-                preview_max = (int(alloc_w * 1.2), int(alloc_h * 1.2))
-                preview_img = self.processor.get_preview(
-                    self._current_adjustments,
-                    preview_max
-                )
-
+            preview_img = self._render_preview_image(self._current_adjustments)
             if preview_img is None:
                 return
-
-            # Most reliable cross-version way for live previews
-            import tempfile, os
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-                preview_img.save(tmp.name, "PNG")
-                tex = Gdk.Texture.new_from_file(Gio.File.new_for_path(tmp.name))
-                self.preview_picture.set_paintable(tex)
-                try:
-                    os.unlink(tmp.name)
-                except Exception:
-                    pass
-        except Exception as e:
-            # Don't spam console on every slider move
+            texture = self._texture_from_pil(preview_img)
+            self.preview_picture.set_paintable(texture)
+            if self._corr is not None and self._corr.get_visible():
+                if self._corr.showing_original():
+                    original = self._render_preview_image(coerce({}))
+                    if original is not None:
+                        self._corr.show_texture(self._texture_from_pil(original))
+                else:
+                    self._corr.show_texture(texture)
+        except Exception:
             self.status_label.set_text("Błąd generowania podglądu")
 
     def _pil_to_bytes(self, img) -> bytes:
@@ -1014,13 +1154,43 @@ class WalloraWindow(Adw.ApplicationWindow):
         img.save(b, format="PNG")
         return b.getvalue()
 
-    def _on_adjustment_changed(self, scale, key):
-        val = scale.get_value()
-        self._current_adjustments[key] = val
-        self.config.set("adjustments", self._current_adjustments)
-
-        # Live update preview
+    def _open_correction(self, *_args):
+        if self._corr is None:
+            self._corr = CorrectionWindow(self)
+        self._corr.sync(self._current_adjustments, self._current_item, self._current_scaling)
+        self._corr.present()
+        self._update_preview()
+        # The frame has no size until the window is mapped. Render again then.
         GLib.idle_add(self._update_preview)
+
+    def _notify_corr_item(self, item: WallpaperItem):
+        if self._corr is not None and self._corr.get_visible():
+            self._corr.sync_item(item)
+
+    def note_adjustment(self, key: str, value: float) -> None:
+        self._current_adjustments[key] = float(value)
+        self._schedule_correction_preview()
+
+    def replace_adjustments(self, values: dict) -> None:
+        self._current_adjustments = coerce(values)
+        self._schedule_correction_preview()
+
+    def request_preview(self) -> None:
+        self._schedule_correction_preview()
+
+    def apply_current_wallpaper(self) -> None:
+        self._apply_current()
+
+    def _schedule_correction_preview(self) -> None:
+        if self._corr_preview_src:
+            GLib.source_remove(self._corr_preview_src)
+        self._corr_preview_src = GLib.timeout_add(80, self._flush_correction_preview)
+
+    def _flush_correction_preview(self) -> bool:
+        self._corr_preview_src = 0
+        self.config.set("adjustments", self._current_adjustments)
+        self._update_preview()
+        return False
 
     def _on_scaling_changed(self, combo, _pspec):
         idx = combo.get_selected()
@@ -1029,38 +1199,9 @@ class WalloraWindow(Adw.ApplicationWindow):
             self._current_scaling = internal
         else:
             self._current_scaling = "fit"
-        # Update preview so user sees how the crop/letterbox will roughly look
+        if self._corr is not None and self._corr.get_visible():
+            self._corr.note_scaling(self._current_scaling)
         GLib.idle_add(self._update_preview)
-
-    def _on_reset_adjustments(self, *_):
-        """Reset all image correction settings to original neutral values."""
-        neutral = {
-            "brightness": 1.0,
-            "contrast": 1.0,
-            "saturation": 1.0,
-            "hue": 0,
-            "gamma": 1.0,
-            "sharpness": 1.0,
-            "temperature": 0,
-            "blur": 0.0,
-            "vignette": 0.0,
-            "edge_blur": 0.0,
-            "edge_tint": 0,
-            "bg_blur": 0.5,
-            "bg_expand": 0.0,
-            "bg_fade": 0.1,
-        }
-        self._current_adjustments = neutral.copy()
-        # Also update the saved config defaults
-        self.config.reset_adjustments()
-        for k, scale in self.sliders.items():
-            val = self._current_adjustments.get(k, 1.0)
-            if k in ("temperature", "hue", "vignette", "edge_tint", "edge_blur", "bg_fade"):
-                val = self._current_adjustments.get(k, 0 if k != "bg_fade" else 0.1)
-            elif k in ("gamma", "bg_blur", "bg_expand"):
-                val = self._current_adjustments.get(k, 1.0 if k == "gamma" else 0.5 if k == "bg_blur" else 0.0)
-            scale.set_value(val)
-        self._update_preview()
 
     def _on_row_star_clicked(self, _btn, item: WallpaperItem):
         self._current_item = item
@@ -1103,6 +1244,343 @@ class WalloraWindow(Adw.ApplicationWindow):
             self.fav_btn.set_label("★ W ulubionych")
         else:
             self.fav_btn.set_label("★ Do ulubionych")
+
+    def _build_playlist_library(self, sidebar: Gtk.Box):
+        label = Gtk.Label(label="Playlisty", xalign=0, margin_top=8)
+        label.add_css_class("heading")
+        sidebar.append(label)
+
+        hint = Gtk.Label(
+            label="Nazwij bieżącą listę, zapisz ją i wczytaj później.",
+            xalign=0,
+        )
+        hint.add_css_class("dim-label")
+        hint.set_wrap(True)
+        sidebar.append(hint)
+
+        self.pl_name = Gtk.Entry()
+        self.pl_name.set_placeholder_text("Nazwa playlisty")
+        self.pl_name.set_hexpand(True)
+        self.pl_name.set_max_length(80)
+        self.pl_name.set_tooltip_text("Nazwa zapisu. Enter zapisuje otwartą listę.")
+        self.pl_name.connect("activate", self._on_playlist_save)
+        sidebar.append(self.pl_name)
+
+        save_btn = Gtk.Button(label="Zapisz")
+        save_btn.set_tooltip_text("Zapisuje otwartą listę tapet pod tą nazwą")
+        save_btn.connect("clicked", self._on_playlist_save)
+        new_btn = Gtk.Button(label="Nowa")
+        new_btn.set_tooltip_text("Czyści otwartą listę. Zapisane playlisty zostają.")
+        new_btn.connect("clicked", self._on_playlist_new)
+        row = Gtk.Box(spacing=4)
+        row.set_homogeneous(True)
+        row.append(save_btn)
+        row.append(new_btn)
+        sidebar.append(row)
+
+        self.pl_saved = Gtk.DropDown.new_from_strings([])
+        self.pl_saved.set_hexpand(True)
+        self.pl_saved.set_tooltip_text("Zapisane playlisty")
+        sidebar.append(self.pl_saved)
+
+        self.pl_load_btn = Gtk.Button(label="Wczytaj")
+        self.pl_load_btn.set_tooltip_text("Wczytuje zaznaczoną playlistę jako otwartą")
+        self.pl_load_btn.connect("clicked", self._on_playlist_load)
+        self.pl_rename_btn = Gtk.Button(label="Zmień")
+        self.pl_rename_btn.set_tooltip_text("Zmienia nazwę zaznaczonej playlisty na tekst z pola")
+        self.pl_rename_btn.connect("clicked", self._on_playlist_rename)
+        self.pl_delete_btn = Gtk.Button(label="Usuń")
+        self.pl_delete_btn.set_tooltip_text("Usuwa zapis playlisty. Pliki tapet zostają.")
+        self.pl_delete_btn.connect("clicked", self._on_playlist_delete)
+        actions = Gtk.Box(spacing=4)
+        actions.set_homogeneous(True)
+        actions.append(self.pl_load_btn)
+        actions.append(self.pl_rename_btn)
+        actions.append(self.pl_delete_btn)
+        sidebar.append(actions)
+
+        self.pl_status = Gtk.Label(xalign=0)
+        self.pl_status.add_css_class("dim-label")
+        self.pl_status.set_wrap(True)
+        sidebar.append(self.pl_status)
+
+    def _selected_saved_playlist(self) -> str:
+        model = self.pl_saved.get_model()
+        if model is None or model.get_n_items() == 0:
+            return ""
+        index = self.pl_saved.get_selected()
+        if index >= model.get_n_items():
+            return ""
+        return model.get_string(index) or ""
+
+    def _refresh_playlist_status(self):
+        if not hasattr(self, "pl_status"):
+            return
+        name = self.config.open_playlist_name()
+        count = _tapety(len(self.config.playlist_items()))
+        if name and self.config.open_playlist_dirty():
+            text = f"Otwarta: {name} · {count} · niezapisane zmiany"
+        elif name:
+            text = f"Otwarta: {name} · {count}"
+        elif self.config.playlist_items():
+            text = f"Bez nazwy · {count} · niezapisana"
+        else:
+            text = "Wpisz nazwę i naciśnij Zapisz. Wczytasz ją z listy."
+        self.pl_status.set_text(text)
+
+    def _refresh_playlist_library_ui(self, select: str | None = None):
+        if not hasattr(self, "pl_saved"):
+            return
+        names = self.config.playlist_names()
+        previous = self._selected_saved_playlist()
+        model = Gtk.StringList()
+        for saved_name in names:
+            model.append(saved_name)
+        self.pl_saved.set_model(model)
+        want = select if select in names else previous if previous in names else ""
+        if want:
+            self.pl_saved.set_selected(names.index(want))
+        has_saved = bool(names)
+        self.pl_load_btn.set_sensitive(has_saved)
+        self.pl_rename_btn.set_sensitive(has_saved)
+        self.pl_delete_btn.set_sensitive(has_saved)
+        self._refresh_playlist_filter_label()
+
+    def _confirm(self, heading: str, body: str, confirm: str, on_yes, *, destructive: bool = False):
+        dialog = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
+        dialog.add_response("cancel", "Anuluj")
+        dialog.add_response("ok", confirm)
+        appearance = (
+            Adw.ResponseAppearance.DESTRUCTIVE
+            if destructive
+            else Adw.ResponseAppearance.SUGGESTED
+        )
+        dialog.set_response_appearance("ok", appearance)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dialog, response):
+            dialog.close()
+            if response == "ok":
+                on_yes()
+
+        dialog.connect("response", on_response)
+        dialog.present()
+
+    def _on_playlist_save(self, *_):
+        name = normalize_name(self.pl_name.get_text())
+        if not name:
+            self._show_toast("Wpisz nazwę playlisty")
+            self.pl_name.grab_focus()
+            return
+        self.pl_name.set_text(name)
+        existing = self.config.saved_playlist_items(name)
+        if existing is not None and name != self.config.open_playlist_name():
+            self._confirm(
+                f"Nadpisać „{name}”?",
+                "Ta nazwa jest już zapisana. Bieżąca lista tapet zastąpi tamten zapis.",
+                "Nadpisz",
+                lambda: self._commit_playlist_save(name),
+                destructive=True,
+            )
+            return
+        self._commit_playlist_save(name)
+
+    def _commit_playlist_save(self, name: str):
+        saved = self.config.save_named_playlist(name)
+        if not saved:
+            self._show_toast("Wpisz nazwę playlisty")
+            return
+        self.pl_name.set_text(saved)
+        self._refresh_playlist_library_ui(select=saved)
+        if self.filter_playlist.get_active():
+            self._refresh_grid()
+        self._show_toast(f"Zapisano „{saved}”")
+
+    def _on_playlist_new(self, *_):
+        if self.config.playlist_items() or self.config.open_playlist_name():
+            if self.config.open_playlist_dirty():
+                body = "Niezapisane zmiany przepadną. Zapisane playlisty zostają."
+            else:
+                body = "Otwarta lista zniknie z ekranu. Zapis zostaje i można go wczytać."
+            self._confirm(
+                "Wyczyścić otwartą playlistę?",
+                body,
+                "Wyczyść",
+                self._commit_playlist_new,
+                destructive=True,
+            )
+            return
+        self._commit_playlist_new()
+
+    def _commit_playlist_new(self):
+        self.config.clear_open_playlist()
+        self.pl_name.set_text("")
+        self._show_open_playlist(switch_source=False)
+        self._show_toast("Nowa playlista. Dodaj tapety i zapisz ją pod nazwą.")
+
+    def _on_playlist_load(self, *_):
+        name = self._selected_saved_playlist()
+        if not name:
+            self._show_toast("Wybierz playlistę z listy")
+            return
+        if self.config.open_playlist_dirty():
+            self._confirm(
+                f"Wczytać „{name}”?",
+                "Niezapisane zmiany w otwartej playliście przepadną.",
+                "Wczytaj",
+                lambda n=name: self._commit_playlist_load(n),
+            )
+            return
+        self._commit_playlist_load(name)
+
+    def _commit_playlist_load(self, name: str):
+        if not self.config.load_named_playlist(name):
+            self._show_toast("Nie ma takiej playlisty")
+            self._refresh_playlist_library_ui()
+            return
+        self.pl_name.set_text(self.config.open_playlist_name())
+        self._show_open_playlist(switch_source=True)
+        self._show_toast(f"Wczytano „{name}”")
+
+    def _on_playlist_rename(self, *_):
+        old = self._selected_saved_playlist()
+        new = normalize_name(self.pl_name.get_text())
+        if not old:
+            self._show_toast("Wybierz playlistę z listy")
+            return
+        if not new:
+            self._show_toast("Wpisz nową nazwę w polu powyżej")
+            self.pl_name.grab_focus()
+            return
+        status = self.config.rename_saved_playlist(old, new)
+        if status == "same":
+            self._show_toast("Ta playlista już tak się nazywa")
+            return
+        if status == "exists":
+            self._show_toast("Taka nazwa już jest")
+            return
+        if status != "ok":
+            self._show_toast("Nie ma takiej playlisty")
+            self._refresh_playlist_library_ui()
+            return
+        self.pl_name.set_text(new)
+        self._refresh_playlist_library_ui(select=new)
+        if self.filter_playlist.get_active():
+            self._refresh_grid()
+        self._show_toast(f"Zmieniono nazwę na „{new}”")
+
+    def _on_playlist_delete(self, *_):
+        name = self._selected_saved_playlist()
+        if not name:
+            self._show_toast("Wybierz playlistę z listy")
+            return
+        if name == self.config.open_playlist_name():
+            body = "Otwarta lista zostaje na ekranie, ale bez nazwy. Pliki tapet zostają."
+        else:
+            body = "Pliki tapet zostają na dysku. Znika tylko zapis playlisty."
+        self._confirm(
+            f"Usunąć zapis „{name}”?",
+            body,
+            "Usuń",
+            lambda n=name: self._commit_playlist_delete(n),
+            destructive=True,
+        )
+
+    def _commit_playlist_delete(self, name: str):
+        if not self.config.delete_named_playlist(name):
+            self._show_toast("Nie ma takiej playlisty")
+        else:
+            if normalize_name(self.pl_name.get_text()) == name and not self.config.open_playlist_name():
+                self.pl_name.set_text("")
+            self._show_toast(f"Usunięto zapis „{name}”")
+        self._refresh_playlist_library_ui()
+        if self.filter_playlist.get_active():
+            self._refresh_grid()
+
+    def _show_open_playlist(self, *, switch_source: bool):
+        if switch_source and self.config.slideshow_source() != "playlist":
+            self.config.set_slideshow_source("playlist")
+            self._sync_slideshow_controls()
+        if not self.filter_playlist.get_active():
+            self.filter_playlist.set_active(True)
+        else:
+            self._refresh_grid()
+        self._sync_running_playlist()
+        open_name = self.config.open_playlist_name()
+        self._refresh_playlist_library_ui(select=open_name or None)
+        self._update_playlist_button()
+
+    def _on_row_playlist_clicked(self, _btn, item: WallpaperItem):
+        self._toggle_playlist_item(item)
+
+    def _on_playlist_button(self, *_):
+        if not self._current_item:
+            self._show_toast("Najpierw wybierz tapetę z listy")
+            return
+        self._toggle_playlist_item(self._current_item)
+
+    def _on_playlist_move(self, _btn, item: WallpaperItem, delta: int):
+        self.config.move_in_playlist(str(item.path), delta)
+        self._current_item = item
+        self._sync_running_playlist()
+        self._refresh_grid()
+
+    def _toggle_playlist_item(self, item: WallpaperItem):
+        path = str(item.path)
+        if self.config.in_playlist(path):
+            self.config.remove_from_playlist(path)
+            self._show_toast("Usunięto z playlisty")
+        else:
+            if not Path(path).is_file():
+                self._show_toast("Tego pliku nie ma na dysku")
+                return
+            self.config.add_to_playlist(path)
+            self._show_toast("Dodano do playlisty")
+        self._current_item = item
+        self._update_playlist_button()
+        self._sync_running_playlist()
+        self._refresh_grid()
+
+    def _update_playlist_button(self):
+        if not hasattr(self, "playlist_btn"):
+            return
+        has_item = self._current_item is not None
+        self.playlist_btn.set_sensitive(has_item)
+        if has_item and self.config.in_playlist(str(self._current_item.path)):
+            self.playlist_btn.set_label("Na playliście")
+        else:
+            self.playlist_btn.set_label("Do playlisty")
+        self._refresh_playlist_filter_label()
+
+    def _sync_running_playlist(self):
+        if self.config.slideshow_source() != "playlist":
+            return
+        if self.animated.sequence_running():
+            paths, message = self._collect_slideshow_paths()
+            if paths and self._all_animated(paths):
+                if not self.animated.replace_sequence(
+                    paths,
+                    random_order=bool(self.config.get("slideshow.random", True)),
+                ):
+                    self._start_slideshow(announce=False)
+                else:
+                    self._update_slideshow_status()
+                return
+            self._disarm_sequence_poll()
+            self.animated.stop_sequence()
+            if not paths:
+                self._fail_slideshow(message or "Playlist jest pusta — odtwarzanie zatrzymane")
+                return
+            self._start_slideshow(announce=False)
+            return
+        if not self.slideshow.has_session:
+            return
+        paths, message = self._collect_slideshow_paths()
+        if not paths:
+            self._fail_slideshow(message or "Playlist jest pusta — odtwarzanie zatrzymane")
+            return
+        self.slideshow.replace_order(paths)
 
     def _on_save_favorite_copy(self, *_):
         if not self._current_item:
@@ -1234,6 +1712,110 @@ class WalloraWindow(Adw.ApplicationWindow):
         self._show_toast(result.get("msg") or "Przywrócono ulubione")
 
     # === Apply ===
+
+    def _login_screen_subtitle(self) -> str:
+        source = str(self.config.get("login_screen.source", "") or "")
+        if self.config.get("login_screen.installed") and source:
+            return source
+        if self.config.get("login_screen.installed"):
+            return "Ustawiony. Ścieżka źródła nie jest zapisana."
+        if sys.platform == "win32":
+            return "Obraz Windowsa. Pulpit ma własną tapetę."
+        return "Domyślny kolor GNOME. Pulpit ma własną tapetę."
+
+    def _refresh_login_status(self):
+        row = getattr(self, "_login_status_row", None)
+        if row is not None:
+            row.set_subtitle(self._login_screen_subtitle())
+
+    def _on_set_login_clicked(self, *_):
+        if not self._current_item:
+            self._show_toast("Wybierz tapetę")
+            return
+        self._start_login_wallpaper(self._current_item.path)
+
+    def _on_pick_login_file(self, *_):
+        dialog = Gtk.FileDialog(
+            title="Obraz ekranu blokady" if sys.platform == "win32" else "Obraz ekranu logowania"
+        )
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        kind = Gtk.FileFilter()
+        kind.set_name("Obrazy i wideo")
+        kind.add_mime_type("image/jpeg")
+        kind.add_mime_type("image/png")
+        kind.add_mime_type("image/webp")
+        kind.add_mime_type("image/gif")
+        kind.add_mime_type("video/webm")
+        kind.add_mime_type("video/mp4")
+        kind.add_mime_type("video/x-matroska")
+        filters.append(kind)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._on_login_file_chosen)
+
+    def _on_login_file_chosen(self, dialog, result):
+        try:
+            chosen = dialog.open_finish(result)
+        except Exception:
+            return
+        if not chosen:
+            return
+        path = chosen.get_path()
+        if not path:
+            self._show_toast("Ten plik nie ma lokalnej ścieżki")
+            return
+        self._start_login_wallpaper(Path(path))
+
+    def _on_clear_login_clicked(self, *_):
+        if self._login_busy:
+            self._show_toast("Poczekaj na klucz FIDO")
+            return
+        self._login_busy = True
+        self._show_toast("Dotknij klucza FIDO — przywracam domyślny ekran logowania")
+
+        def worker():
+            try:
+                ok, msg = clear_login_wallpaper()
+            except Exception as exc:
+                ok, msg = False, str(exc)
+
+            def finish():
+                self._login_busy = False
+                if ok:
+                    self.config.set("login_screen.installed", False)
+                    self.config.set("login_screen.source", "")
+                    self._refresh_login_status()
+                self._show_toast(msg)
+                return False
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_login_wallpaper(self, path: Path):
+        if self._login_busy:
+            self._show_toast("Poczekaj na klucz FIDO")
+            return
+        self._login_busy = True
+        self._show_toast("Dotknij klucza FIDO — zapisuję ekran logowania. Pulpit zostaje.")
+
+        def worker():
+            try:
+                ok, msg = set_login_wallpaper(path)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+
+            def finish():
+                self._login_busy = False
+                if ok:
+                    self.config.set("login_screen.source", str(path))
+                    self.config.set("login_screen.installed", True)
+                    self._refresh_login_status()
+                self._show_toast(msg)
+                return False
+
+            GLib.idle_add(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_apply_clicked(self, *_):
         if not self._current_item:
@@ -1397,16 +1979,22 @@ class WalloraWindow(Adw.ApplicationWindow):
     # === Slideshow ===
 
     def _on_slideshow_toggled(self, btn):
+        if self._ss_ui_lock:
+            return
         enabled = btn.get_active()
         self.config.set("slideshow.enabled", enabled)
 
         if enabled:
+            if self.filter_playlist.get_active():
+                self.config.set_slideshow_source("playlist")
+                self._sync_slideshow_controls()
             self._start_slideshow()
         else:
+            self._slideshow_after_scan = False
             self.slideshow.stop()
-            app = self.get_application()
-            if app:
-                app.release()
+            self._disarm_sequence_poll()
+            self.animated.stop_sequence()
+            self._release_slideshow()
             self.ss_prev_btn.set_sensitive(False)
             self.ss_next_btn.set_sensitive(False)
             self.ss_play_btn.set_icon_name("media-playback-start-symbolic")
@@ -1414,92 +2002,335 @@ class WalloraWindow(Adw.ApplicationWindow):
             self._refresh_interval_controls()
             self._show_toast("Automatyczna zmiana wyłączona")
 
-    def _start_slideshow(self):
-        only_fav = self.config.get("slideshow.only_favorites", False)
-        only_recent = self.config.get("slideshow.only_recent", False)
-
-        items = self.library.get_filtered(
-            only_favorites=only_fav,
-            only_recent=only_recent
-        )
-        if not items:
-            items = self.library.items
-        if not items:
-            self._show_toast("Brak tapet w bibliotece")
-            self.slideshow_toggle.set_active(False)
+    def _hold_slideshow(self):
+        if self._slideshow_held:
             return
+        app = self.get_application()
+        if app is None:
+            return
+        app.hold()
+        self._slideshow_held = True
 
-        paths = [str(i.path) for i in items]
+    def _release_slideshow(self):
+        if not self._slideshow_held:
+            return
+        app = self.get_application()
+        if app is not None:
+            app.release()
+        self._slideshow_held = False
 
-        # Optionally exclude videos from slideshow (default: yes)
-        if not self.config.get("animated.include_in_slideshow", False):
-            paths = [str(i.path) for i in items if not i.is_animated]
-            if not paths:
-                self._show_toast("Brak statycznych tapet do slideshow (wykluczono wideo)")
-                self.slideshow_toggle.set_active(False)
-                return
+    def _fail_slideshow(self, message: str):
+        self._disarm_sequence_poll()
+        self.slideshow.stop()
+        self.animated.stop_sequence()
+        self._release_slideshow()
+        self._ss_ui_lock = True
+        if self.slideshow_toggle.get_active():
+            self.slideshow_toggle.set_active(False)
+        self._ss_ui_lock = False
+        self.config.set("slideshow.enabled", False)
+        self.ss_prev_btn.set_sensitive(False)
+        self.ss_next_btn.set_sensitive(False)
+        self.ss_play_btn.set_icon_name("media-playback-start-symbolic")
+        self.ss_status_label.set_text("")
+        if message:
+            self._show_toast(message, timeout=4)
 
-        def do_set():
-            # Pick next and apply without showing many toasts
-            if not paths:
-                return
-            import random
-            chosen = random.choice(paths) if self.config.get("slideshow.random") else paths[0]
-            for it in self.library.items:
-                if str(it.path) == chosen:
-                    self._current_item = it
-                    if it.is_animated:
-                        self._apply_animated(show_toast=False)
-                        GLib.idle_add(lambda: self._show_video_preview(it) or False)
-                    elif self.processor.load(it.path):
-                        self._apply_current(show_toast=False)
-                        GLib.idle_add(self._update_preview)
-                    break
-            GLib.idle_add(self._update_slideshow_status)
+    def _path_is_animated(self, path: str) -> bool:
+        for item in self.library.items:
+            if str(item.path) == path:
+                return bool(item.is_animated)
+        return WallpaperItem(path=Path(path)).is_animated
 
-        interval = self.config.get("slideshow.interval_seconds", 300)
-        self.slideshow.start(paths, do_set, interval)
+    def _item_for_path(self, path: str) -> Optional[WallpaperItem]:
+        for item in self.library.items:
+            if str(item.path) == path:
+                return item
+        file_path = Path(path)
+        if not file_path.is_file():
+            return None
+        return WallpaperItem(path=file_path, is_favorite=self.config.is_favorite(path))
 
-        # Update UI
+    def _collect_slideshow_paths(self) -> tuple[list[str], str]:
+        """Paths in play order, plus an error message when there is nothing to play."""
+        source = self.config.slideshow_source()
+        include_anim = bool(self.config.get("animated.include_in_slideshow", False))
+
+        if source == "playlist":
+            files = [p for p in self.config.playlist_items() if Path(p).is_file()]
+            return collect_playlist_paths(
+                files,
+                include_animated=include_anim,
+                is_animated=self._path_is_animated,
+            )
+
+        if source == "recent":
+            by_path = {str(i.path): i for i in self.library.items}
+            items = [by_path[p] for p in self.config.get("recent", []) if p in by_path]
+        elif source == "favorites":
+            items = self.library.get_filtered(only_favorites=True)
+        else:
+            items = list(self.library.items)
+
+        still = items if include_anim else [i for i in items if not i.is_animated]
+        paths = [str(i.path) for i in still if i.path.is_file()]
+        if paths:
+            return paths, ""
+        if items and not include_anim:
+            return [], "Brak statycznych tapet. Filmy są wyłączone w Preferencjach."
+        where = {"favorites": "ulubionych", "recent": "ostatnich"}.get(source, "bibliotece")
+        return [], f"Brak tapet w {where}."
+
+    def _play_path(self, path: str):
+        item = self._item_for_path(path)
+        if item is None or not Path(path).is_file():
+            return
+        self._current_item = item
+        self._update_fav_button()
+        self._update_playlist_button()
+        kind = "🎬 animacja" if item.is_animated else "🖼️ obraz"
+        self.file_label.set_text(f"{kind}  ·  {item.path}")
+        row = self._list_rows.get(str(item.path))
+        if row is not None and self.thumbnail_list.get_selected_row() is not row:
+            self.thumbnail_list.select_row(row)
+        if item.is_animated:
+            self._apply_animated(show_toast=False)
+            GLib.idle_add(lambda it=item: self._show_video_preview(it) or False)
+        elif self.processor.load(item.path):
+            self._apply_current(show_toast=False)
+            GLib.idle_add(self._update_preview)
+        GLib.idle_add(self._update_slideshow_status)
+
+    def _all_animated(self, paths: list[str]) -> bool:
+        return bool(paths) and all(self._path_is_animated(p) for p in paths)
+
+    def _disarm_sequence_poll(self):
+        if self._seq_poll_id:
+            GLib.source_remove(self._seq_poll_id)
+            self._seq_poll_id = 0
+
+    def _arm_sequence_poll(self):
+        if self._seq_poll_id:
+            return
+        self._seq_poll_id = GLib.timeout_add_seconds(1, self._on_sequence_poll)
+
+    def _on_sequence_poll(self) -> bool:
+        if not self.animated.sequence_running():
+            self._seq_poll_id = 0
+            return False
+        self._update_slideshow_status()
+        self._reflect_sequence_item()
+        return True
+
+    def _reflect_sequence_item(self):
+        status = self.animated.sequence_status() or {}
+        path = str(status.get("path") or "")
+        if not path:
+            return
+        item = self._item_for_path(path)
+        if item is None:
+            return
+        if self._current_item is not None and str(self._current_item.path) == str(item.path):
+            return
+        self._current_item = item
+        self._update_fav_button()
+        self._update_playlist_button()
+        self.file_label.set_text(f"🎬 animacja  ·  {item.path}")
+        row = self._list_rows.get(str(item.path))
+        if row is not None and self.thumbnail_list.get_selected_row() is not row:
+            self.thumbnail_list.select_row(row)
+
+    def _start_video_sequence(self, paths: list[str], *, announce: bool) -> bool:
+        self.slideshow.stop()
+        anim_cfg = self.config.get("animated", {}) or {}
+        mute = bool(anim_cfg.get("mute", True))
+        random_order = bool(self.config.get("slideshow.random", True))
+        ok, msg = self.animated.start_sequence(
+            paths, mute=mute, random_order=random_order,
+        )
+        if not ok:
+            self._fail_slideshow(msg or "Nie udało się uruchomić filmów")
+            return False
         self.ss_prev_btn.set_sensitive(True)
         self.ss_next_btn.set_sensitive(True)
         self.ss_play_btn.set_icon_name("media-playback-pause-symbolic")
-        self._show_toast(f"Automatyczna zmiana włączona ({format_duration(interval)}). Zamknięcie okna nie przerwie jej działania.")
+        self._hold_slideshow()
+        self._arm_sequence_poll()
+        self._update_slideshow_status()
+        self._reflect_sequence_item()
+        if announce:
+            mode = "losowo" if random_order else "po kolei"
+            src = dict(zip(self._ss_source_ids, self._ss_source_labels)).get(
+                self.config.slideshow_source(), "Wszystkie"
+            )
+            self._show_toast(
+                f"Odtwarzanie: {src}, {mode}. Każdy film raz, bez efektu zmiany tapety.",
+                timeout=4,
+            )
+        return True
 
-        # Keep the application alive even if window is closed
-        app = self.get_application()
-        if app:
-            app.hold()
+    def _start_slideshow(self, *, announce: bool = True) -> bool:
+        paths, message = self._collect_slideshow_paths()
+        if not paths:
+            self._fail_slideshow(message or "Brak tapet do odtwarzania")
+            return False
+        if self._all_animated(paths) and self.animated.can_smooth_sequence():
+            return self._start_video_sequence(paths, announce=announce)
+
+        self._disarm_sequence_poll()
+        self.animated.stop_sequence()
+
+        interval = int(self.config.get("slideshow.interval_seconds", 300) or 300)
+        self.slideshow.start(paths, self._play_path, interval)
+
+        self.ss_prev_btn.set_sensitive(True)
+        self.ss_next_btn.set_sensitive(True)
+        self.ss_play_btn.set_icon_name("media-playback-pause-symbolic")
+        self._hold_slideshow()
         self._refresh_interval_controls()
         self._update_slideshow_status()
+        if announce:
+            mode = "losowo" if self.config.get("slideshow.random", True) else "po kolei"
+            src = dict(zip(self._ss_source_ids, self._ss_source_labels)).get(
+                self.config.slideshow_source(), "Wszystkie"
+            )
+            self._show_toast(
+                f"Odtwarzanie: {src}, {mode}, co {format_duration(interval)}. "
+                "Zamknięcie okna nie przerywa zmiany.",
+                timeout=4,
+            )
+        return True
 
     def _on_slideshow_prev(self, *_):
-        if self.slideshow.is_running:
+        if self.animated.sequence_running():
+            if not self.animated.sequence_prev():
+                self._show_toast("Nie udało się cofnąć filmu")
+            self._update_slideshow_status()
+            self._reflect_sequence_item()
+            return
+        if self.slideshow.has_session:
             self.slideshow.advance_prev()
             self._update_slideshow_status()
 
     def _on_slideshow_next(self, *_):
-        if self.slideshow.is_running:
+        if self.animated.sequence_running():
+            if not self.animated.sequence_next():
+                self._show_toast("Nie udało się przejść do następnego filmu")
+            self._update_slideshow_status()
+            self._reflect_sequence_item()
+            return
+        if self.slideshow.has_session:
             self.slideshow.advance_next()
             self._update_slideshow_status()
 
     def _on_slideshow_playpause(self, *_):
+        if self.animated.sequence_running():
+            if self.animated.sequence_toggle_pause() is None:
+                self._show_toast("Nie udało się wstrzymać filmu")
+            self._update_slideshow_status()
+            return
         if self.slideshow.is_running:
-            self.slideshow.stop()
+            self.slideshow.pause()
             self.ss_play_btn.set_icon_name("media-playback-start-symbolic")
-            self.ss_status_label.set_text("Wstrzymano")
-        else:
-            # Restart slideshow from current library state
+            self._update_slideshow_status()
+            return
+        if self.slideshow.has_session:
+            interval = int(self.config.get("slideshow.interval_seconds", 300) or 300)
+            self.slideshow.resume(interval)
+            self.ss_play_btn.set_icon_name("media-playback-pause-symbolic")
+            self._update_slideshow_status()
+            return
+        if not self.slideshow_toggle.get_active():
             self.slideshow_toggle.set_active(True)
+            return
+        self._start_slideshow(announce=False)
 
     def _update_slideshow_status(self):
-        if not self.slideshow.is_running:
+        if not hasattr(self, "ss_status_label"):
+            return
+        if self.animated.sequence_running():
+            status = self.animated.sequence_status() or {}
+            pos = int(status.get("pos") or 0)
+            length = int(status.get("length") or 0)
+            if length:
+                mode = "losowo" if self.config.get("slideshow.random", True) else "po kolei"
+                text = f"{pos}/{length} · {mode} · każdy film raz"
+            else:
+                text = "każdy film raz"
+            if self.config.slideshow_source() == "playlist":
+                text = (self.config.open_playlist_name() or "Playlista") + " · " + text
+            if status.get("paused"):
+                text += " · wstrzymano"
+                self.ss_play_btn.set_icon_name("media-playback-start-symbolic")
+            else:
+                self.ss_play_btn.set_icon_name("media-playback-pause-symbolic")
+            self.ss_status_label.set_text(text)
+            return
+        if not self.slideshow.has_session:
             self.ss_status_label.set_text("")
             return
-        length = self.slideshow.get_playlist_length()
-        idx = self.slideshow.get_current_index() + 1
+        pos, length = self.slideshow.progress()
         interval = self.config.get("slideshow.interval_seconds", 300)
-        self.ss_status_label.set_text(f"{idx}/{length} • co {format_duration(interval)}")
+        if self.config.get("slideshow.random", True):
+            text = f"losowo · {length} tapet · co {format_duration(interval)}"
+        else:
+            text = f"{pos}/{length} · po kolei · co {format_duration(interval)}"
+        if self.config.slideshow_source() == "playlist":
+            text = (self.config.open_playlist_name() or "Playlista") + " · " + text
+        if not self.slideshow.is_running:
+            text += " · wstrzymano"
+        self.ss_status_label.set_text(text)
+
+    def _sync_slideshow_controls(self):
+        self._ss_ui_lock = True
+        try:
+            if hasattr(self, "ss_source"):
+                src = self.config.slideshow_source()
+                try:
+                    idx = self._ss_source_ids.index(src)
+                except ValueError:
+                    idx = 0
+                self.ss_source.set_selected(idx)
+            if hasattr(self, "ss_mode"):
+                self.ss_mode.set_selected(1 if self.config.get("slideshow.random", True) else 0)
+            self._refresh_interval_controls()
+        finally:
+            self._ss_ui_lock = False
+
+    def _on_ss_source_changed(self, dropdown, _pspec):
+        if self._ss_ui_lock:
+            return
+        idx = dropdown.get_selected()
+        if not (0 <= idx < len(self._ss_source_ids)):
+            return
+        self.config.set_slideshow_source(self._ss_source_ids[idx])
+        if self._ss_source_ids[idx] == "playlist" and not self.filter_playlist.get_active():
+            self.filter_playlist.set_active(True)
+        if self.slideshow.has_session or self.animated.sequence_running():
+            self.slideshow.stop()
+            self._start_slideshow(announce=False)
+
+    def _on_ss_mode_changed(self, dropdown, _pspec):
+        if self._ss_ui_lock:
+            return
+        self.config.set("slideshow.random", dropdown.get_selected() == 1)
+        if self.animated.sequence_running():
+            paths, _message = self._collect_slideshow_paths()
+            if not (
+                paths
+                and self._all_animated(paths)
+                and self.animated.replace_sequence(
+                    paths,
+                    random_order=bool(self.config.get("slideshow.random", True)),
+                )
+            ):
+                self._start_slideshow(announce=False)
+            else:
+                self._update_slideshow_status()
+            return
+        if self.slideshow.has_session:
+            self.slideshow.note_mode_changed()
+            self._update_slideshow_status()
 
     def _on_quick_interval_changed(self, spin):
         """Directly change the slideshow interval from the toolbar spinbutton."""
@@ -1520,8 +2351,17 @@ class WalloraWindow(Adw.ApplicationWindow):
             self.ss_interval_spin.set_value(secs / 60.0)
 
     def _start_slideshow_from_config(self):
-        self.slideshow_toggle.set_active(True)
+        source = self.config.slideshow_source()
+        if source != "playlist" and not self.library.items:
+            self._slideshow_after_scan = True
+            return False
+        self._slideshow_after_scan = False
+        if not self.slideshow_toggle.get_active():
+            self._ss_ui_lock = True
+            self.slideshow_toggle.set_active(True)
+            self._ss_ui_lock = False
         self._start_slideshow()
+        return False
 
     def _show_interval_popover(self, btn):
         pop = Gtk.Popover()
@@ -1562,16 +2402,16 @@ class WalloraWindow(Adw.ApplicationWindow):
         source_label = Gtk.Label(label="Źródło tapet", xalign=0, margin_top=6)
         box.append(source_label)
 
-        source_store = Gtk.StringList.new(["Wszystkie", "Tylko ulubione", "Ostatnie"])
-        source_row = Gtk.DropDown(model=source_store)
-        current_src = 0 if not self.config.get("slideshow.only_favorites") else 1
-        if self.config.get("slideshow.only_recent", False):
-            current_src = 2
+        source_row = Gtk.DropDown.new_from_strings(list(self._ss_source_labels))
+        try:
+            current_src = self._ss_source_ids.index(self.config.slideshow_source())
+        except ValueError:
+            current_src = 0
         source_row.set_selected(current_src)
         box.append(source_row)
 
         # Options
-        random_chk = Gtk.CheckButton(label="Losowa kolejność")
+        random_chk = Gtk.CheckButton(label="Losowo (zamiast po kolei)")
         random_chk.set_active(self.config.get("slideshow.random", True))
         box.append(random_chk)
 
@@ -1585,23 +2425,39 @@ class WalloraWindow(Adw.ApplicationWindow):
 
         def apply():
             secs = int(scale.get_value())
+            old_source = self.config.slideshow_source()
+            old_random = bool(self.config.get("slideshow.random", True))
             self.config.set("slideshow.interval_seconds", secs)
 
             src_idx = source_row.get_selected()
-            only_fav = src_idx == 1
-            only_recent = src_idx == 2
-            self.config.set("slideshow.only_favorites", only_fav)
-            self.config.set("slideshow.only_recent", only_recent)
+            source = self._ss_source_ids[src_idx] if 0 <= src_idx < len(self._ss_source_ids) else "all"
+            self.config.set_slideshow_source(source)
             self.config.set("slideshow.random", random_chk.get_active())
             self.config.set("slideshow.avoid_recent", avoid_repeat.get_active())
 
-            self._refresh_interval_controls()
+            self._sync_slideshow_controls()
 
-            if self.slideshow.is_running:
-                self.slideshow.update_interval(secs)
-                # Restart with new source if needed
-                self.slideshow.stop()
-                self._start_slideshow()
+            if self.slideshow_toggle.get_active():
+                source_changed = source != old_source
+                mode_changed = random_chk.get_active() != old_random
+                if source_changed or not (
+                    self.slideshow.has_session or self.animated.sequence_running()
+                ):
+                    self.slideshow.stop()
+                    self._start_slideshow(announce=False)
+                elif self.animated.sequence_running():
+                    if mode_changed:
+                        self._on_ss_mode_changed(self.ss_mode, None)
+                    else:
+                        self._update_slideshow_status()
+                elif mode_changed:
+                    self.slideshow.note_mode_changed()
+                    self.slideshow.update_interval(secs)
+                    self._update_slideshow_status()
+                else:
+                    self.slideshow.update_interval(secs)
+                    self.slideshow.clear_deck()
+                    self._update_slideshow_status()
 
             pop.popdown()
 
@@ -1623,16 +2479,16 @@ class WalloraWindow(Adw.ApplicationWindow):
         # Rebuild grid to regenerate thumbs
         self._refresh_grid()
 
-    def _show_toast(self, text: str):
+    def _show_toast(self, text: str, timeout: int = 2):
         toast = Adw.Toast(title=text)
-        toast.set_timeout(2)
+        toast.set_timeout(timeout)
         overlay = self.get_content()
         if isinstance(overlay, Adw.ToastOverlay):
             overlay.add_toast(toast)
 
     def show_preferences(self):
         win = Adw.PreferencesWindow(transient_for=self)
-        win.set_title("Preferencje Wallora")
+        win.set_title("Preferencje Wallora 3")
         self._prefs_win = win
         win.connect("close-request", lambda *_: setattr(self, "_prefs_win", None) or False)
 
@@ -1775,6 +2631,41 @@ class WalloraWindow(Adw.ApplicationWindow):
 
         page.add(login_group)
 
+        if sys.platform == "win32":
+            greeter_title = "Ekran blokady"
+            greeter_desc = (
+                "Osobny statyczny obraz na ekranie blokady (Win+L). "
+                "Nie podmienia tapety pulpitu. Film jest jedną klatką."
+            )
+            clear_login_label = "Przywróć ekran blokady Windowsa"
+        else:
+            greeter_title = "Ekran logowania"
+            greeter_desc = (
+                "Osobny statyczny obraz na ekranie GDM, zanim wejdziesz na pulpit. "
+                "Nie podmienia tapety pulpitu. Film jest jedną klatką. "
+                "Zapis prosi o klucz FIDO i widać go po wylogowaniu."
+            )
+            clear_login_label = "Przywróć domyślny ekran logowania"
+        greeter_group = Adw.PreferencesGroup(
+            title=greeter_title,
+            description=greeter_desc,
+        )
+        self._login_status_row = Adw.ActionRow(
+            title="Obraz ekranu blokady" if sys.platform == "win32" else "Obraz ekranu logowania",
+            subtitle=self._login_screen_subtitle(),
+        )
+        greeter_group.add(self._login_status_row)
+
+        pick_login_btn = Gtk.Button(label="Wybierz inny obraz…")
+        pick_login_btn.set_tooltip_text("Plik spoza bieżącego podglądu. Pulpit zostaje.")
+        pick_login_btn.connect("clicked", self._on_pick_login_file)
+        greeter_group.add(pick_login_btn)
+
+        clear_login_btn = Gtk.Button(label=clear_login_label)
+        clear_login_btn.connect("clicked", self._on_clear_login_clicked)
+        greeter_group.add(clear_login_btn)
+        page.add(greeter_group)
+
         # Library
         lib_group = Adw.PreferencesGroup(title="Biblioteka")
         clear_btn = Gtk.Button(label="Wyczyść cache miniatur")
@@ -1837,7 +2728,11 @@ class WalloraWindow(Adw.ApplicationWindow):
 
         poster_row = Adw.SwitchRow(
             title="Ustaw klatkę jako statyczną tapetę",
-            subtitle="Na GNOME poprawia wygląd Overview / ekranu blokady (ffmpeg)",
+            subtitle=(
+                "Klatka zostaje pod filmem, gdy odtwarzacz jeszcze nie wstał"
+                if sys.platform == "win32"
+                else "Na GNOME poprawia wygląd Overview / ekranu blokady (ffmpeg)"
+            ),
         )
         poster_row.set_active(bool(self.config.get("animated.set_poster", True)))
 
@@ -1849,12 +2744,18 @@ class WalloraWindow(Adw.ApplicationWindow):
 
         ss_anim_row = Adw.SwitchRow(
             title="Uwzględniaj wideo w automatycznej zmianie",
-            subtitle="Domyślnie slideshow używa tylko statycznych obrazów",
+            subtitle=(
+                "Domyślnie po kolei i losowo idą same obrazy. "
+                "Playlista z samych filmów i tak gra każdy film raz."
+            ),
         )
         ss_anim_row.set_active(bool(self.config.get("animated.include_in_slideshow", False)))
 
         def on_ss_anim(row, _p):
             self.config.set("animated.include_in_slideshow", row.get_active())
+            if self.slideshow.has_session or self.animated.sequence_running():
+                self.slideshow.stop()
+                self._start_slideshow(announce=False)
 
         ss_anim_row.connect("notify::active", on_ss_anim)
         anim_group.add(ss_anim_row)
@@ -1863,15 +2764,22 @@ class WalloraWindow(Adw.ApplicationWindow):
             title="Backend animacji",
             subtitle="auto wybiera najlepszy dla Twojego pulpitu",
         )
-        backend_ids = ["auto", "mpv-desktop", "gtk-player", "mpvpaper", "mpv-window", "xwinwrap+mpv"]
-        backend_labels = [
-            "Automatyczny (zalecane)",
-            "mpv tapeta Desktop + pętla (GNOME)",
-            "GTK tapeta Desktop",
-            "mpvpaper (Hyprland/Sway)",
-            "mpv fullscreen (niezalecane)",
-            "xwinwrap + mpv (X11)",
-        ]
+        if sys.platform == "win32":
+            backend_ids = ["auto", "win-desktop"]
+            backend_labels = [
+                "Automatyczny (zalecane)",
+                "Pulpit Windows (mpv za ikonami)",
+            ]
+        else:
+            backend_ids = ["auto", "mpv-desktop", "gtk-player", "mpvpaper", "mpv-window", "xwinwrap+mpv"]
+            backend_labels = [
+                "Automatyczny (zalecane)",
+                "mpv tapeta Desktop + pętla (GNOME)",
+                "GTK tapeta Desktop",
+                "mpvpaper (Hyprland/Sway)",
+                "mpv fullscreen (niezalecane)",
+                "xwinwrap + mpv (X11)",
+            ]
         backend_row.set_model(Gtk.StringList.new(backend_labels))
         cur_backend = self.config.get("animated.backend", "auto")
         try:

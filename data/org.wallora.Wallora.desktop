@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Wallora 2
+Name=Wallora 3
 GenericName=Wallpaper Manager
 GenericName[pl]=Menedżer tapet
 Comment=Advanced wallpaper manager with animated video/GIF support
@@ -11,4 +11,5 @@ Categories=Utility;Graphics;GTK;
 Icon=org.wallora.Wallora
 StartupNotify=true
 StartupWMClass=org.wallora.Wallora
+OnlyShowIn=GNOME
 Keywords=wallpaper;tapeta;desktop;background;wallora;animated;video;live;

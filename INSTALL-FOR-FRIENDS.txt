@@ -1,4 +1,4 @@
-Wallora 2 — menedżer tapet (także animowanych)
+Wallora 3 — menedżer tapet (także animowanych)
 
 Pełna instrukcja: INSTALL.md
 https://github.com/GorianWaco/wallora-v2/blob/main/INSTALL.md
@@ -11,7 +11,7 @@ Skrypt sam sprawdzi Flatpak, doda Flathub, pobierze paczkę z GitHuba i zainstal
 
 Uruchomienie:
 
-  menu aplikacji → Wallora 2
+  menu aplikacji → Wallora 3
   albo:  flatpak run org.wallora.Wallora
 
 Odinstalowanie:

@@ -1,4 +1,4 @@
-# Flatpak manifest for Wallora 2
+# Flatpak manifest for Wallora 3
 # Build: ./build-flatpak.sh
 
 app-id: org.wallora.Wallora

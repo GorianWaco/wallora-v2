@@ -1,6 +1,6 @@
-# Wallora 2 — menedżer tapet z animacjami
+# Wallora 3 — menedżer tapet z animacjami
 
-Aplikacja na Linuxa: tapety statyczne i animowane (MP4, WebM, GIF…), kopia ulubionych poza systemem, import teł ze Steam.
+Tapety statyczne i animowane (MP4, WebM, GIF…), kopia ulubionych poza systemem, import teł ze Steam. Linux i Windows.
 
 **Pełna instrukcja:** [INSTALL.md](INSTALL.md)  
 **Paczka:** [GitHub Releases](https://github.com/GorianWaco/wallora-v2/releases/latest)
@@ -13,7 +13,7 @@ Najszybciej — jedna komenda w terminalu:
 curl -fsSL https://raw.githubusercontent.com/GorianWaco/wallora-v2/main/install.sh | bash
 ```
 
-Potem menu aplikacji → **Wallora 2**, albo:
+Potem menu aplikacji → **Wallora 3**, albo:
 
 ```bash
 flatpak run org.wallora.Wallora
@@ -44,6 +44,20 @@ curl -fsSL https://raw.githubusercontent.com/GorianWaco/wallora-v2/main/install.
 Zbudowanie paczki u siebie: `./build-flatpak.sh`.  
 Zależności i instalacja ze źródeł: [INSTALL.md](INSTALL.md).
 
+## Windows
+
+Gotowy plik: [dist/Wallora.exe](dist/Wallora.exe). Na Windowsie dwuklik pyta o rozpakowanie, kopiuje program do `%LOCALAPPDATA%\Wallora` i kładzie skrót **Wallora 3** na pulpicie. Dalej odpalaj skrót. Samo `Wallora.exe` przy każdym dwukliku rozpakowuje się od nowa.
+
+Ze źródeł, gdy MSYS2 jest już na komputerze, w PowerShellu:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\zainstaluj.ps1
+```
+
+Skrypt stawia MSYS2 (przez winget, jeśli go nie ma), GTK 4, libadwaita, Pythona, Pillow, mpv i ffmpeg, potem skrót **Wallora 3** na pulpicie. Sam program: `windows\wallora.cmd`. Jedna tapeta z konsoli: `windows\wallora-cli.cmd --set C:\obraz.jpg`.
+
+Animacja rysuje się za ikonami pulpitu. Ekran blokady (Win+L) jest osobny od pulpitu. Ustawienia lądują w `%APPDATA%\wallora`.
+
 ## Co nowego w v2
 
 - 🎬 **Animowane tapety** — MP4, WebM, MKV, MOV, AVI, GIF
@@ -59,6 +73,12 @@ Zależności i instalacja ze źródeł: [INSTALL.md](INSTALL.md).
 - ⭐ **Kopia ulubionych poza systemem** — folder (Dokumenty / drugi dysk / Nextcloud), żeby tapety nie zginęły przy reinstalacji
 
 Statyczne obrazy działają jak w v1 (korekcja, skalowanie, slideshow).
+
+## Playlist
+
+W filtrze **Playlist** układasz otwartą listę: przycisk „Do playlisty” (albo „+” przy miniaturze), potem strzałki w górę i w dół. Pod filtrami jest sekcja **Playlisty**: wpisujesz nazwę i naciskasz **Zapisz**. Zapisane wybierasz z listy i **Wczytujesz**. **Nowa** czyści otwartą listę, zapisane zostają. **Zmień** przenosi nazwę zaznaczonego zapisu na tekst z pola. **Usuń** kasuje zapis, nie pliki.
+
+Na pasku ustaw źródło **Playlista** oraz tryb **Po kolei** albo **Losowo** i włącz **Automatyczna zmiana**. Wczytanie playlisty samo przełącza źródło. Losowo przechodzi całą listę bez powtórki, a potem tasuje od nowa. Poprzednia, następna i pauza działają też przy wstrzymaniu. Domyślnie filmy są pominięte — włączysz je w Preferencjach.
 
 ## Uruchomienie (z źródeł)
 
@@ -139,7 +159,9 @@ W UI: **Import ze Steam (profil)** → filtr **Animowane 🎬** → ustaw.
 
 ### GNOME (animowana tapeta)
 
-Na GNOME Wayland natywne wideo w warstwie pulpitu nie jest wspierane przez Mutter. Wallora odpala player jako okno **X11 Desktop** (XWayland): pod innymi oknami, poza paskiem zadań, kliknięcia przechodzą na wierzch.
+Na GNOME Wayland natywne wideo w warstwie pulpitu nie jest wspierane przez Mutter. Wallora odpala player jako okno **X11 Desktop** (XWayland): pod innymi oknami, poza paskiem zadań, kliknięcia przechodzą na wierzch. Okno dostaje typ pulpitu zanim się pokaże, więc przy starcie nie miga zwykłe okno.
+
+Playlista złożona z samych filmów gra każdy plik raz i przechodzi do następnego w tym samym odtwarzaczu. Nie ma efektu zmiany tapety. Mieszana lista obrazów i filmów nadal używa interwału.
 
 Jeśli nadal wygląda to jak „odtwarzacz”, użyj backendu w Preferencjach albo rozszerzenia shell (np. Hanabi / GNOME Wallpaper Engine) i wskazuj pliki z `~/.cache/wallora/steam-profiles/`.
 

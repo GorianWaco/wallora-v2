@@ -10,6 +10,26 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 from wallora.utils import get_all_monitors_geometry, get_primary_monitor_geometry
 
 
+def _tone_lut(shadows: float, highlights: float) -> list[int] | None:
+    """256-entry curve. Darks follow `shadows`, lights follow `highlights`."""
+    shadows = max(-1.0, min(1.0, float(shadows)))
+    highlights = max(-1.0, min(1.0, float(highlights)))
+    if abs(shadows) < 0.005 and abs(highlights) < 0.005:
+        return None
+    lut: list[int] = []
+    for i in range(256):
+        t = i / 255.0
+        # Cubic weights keep the opposite end of the range still.
+        t = t + shadows * ((1.0 - t) ** 3) * 0.55
+        t = t + highlights * (t ** 3) * 0.45
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        lut.append(int(round(t * 255.0)))
+    return lut
+
+
 class ImageProcessor:
     """Handles all image adjustments + final wallpaper rendering."""
 
@@ -128,6 +148,12 @@ class ImageProcessor:
             img = ImageEnhance.Brightness(img).enhance(brightness)
         if contrast != 1.0:
             img = ImageEnhance.Contrast(img).enhance(contrast)
+
+        shadows = float(adj.get("shadows", 0.0))
+        highlights = float(adj.get("highlights", 0.0))
+        if abs(shadows) > 0.005 or abs(highlights) > 0.005:
+            img = self._apply_shadows_highlights(img, shadows, highlights)
+
         if saturation != 1.0:
             img = ImageEnhance.Color(img).enhance(saturation)
         if sharpness != 1.0:
@@ -164,6 +190,14 @@ class ImageProcessor:
             img = self._apply_edge_blur_and_tint(img, edge_blur, edge_tint)
 
         return img
+
+    def _apply_shadows_highlights(self, img: Image.Image, shadows: float, highlights: float) -> Image.Image:
+        """Lift or crush darks, and brighten or recover lights. Zero is a no-op."""
+        lut = _tone_lut(shadows, highlights)
+        if lut is None:
+            return img
+        # Pillow wants one 256-entry table per band.
+        return img.point(lut * len(img.getbands()))
 
     def _apply_temperature(self, img: Image.Image, temp: int) -> Image.Image:
         """

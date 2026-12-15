@@ -133,16 +133,13 @@ def main(argv: list[str] | None = None) -> int:
                 32,
                 [atom("_NET_WM_WINDOW_TYPE_DESKTOP")],
             )
+            from wallora.video_sequence import DESKTOP_NET_WM_STATES
+
             xwin.change_property(
                 atom("_NET_WM_STATE"),
                 atom("ATOM"),
                 32,
-                [
-                    atom("_NET_WM_STATE_BELOW"),
-                    atom("_NET_WM_STATE_STICKY"),
-                    atom("_NET_WM_STATE_SKIP_TASKBAR"),
-                    atom("_NET_WM_STATE_SKIP_PAGER"),
-                ],
+                [atom(name) for name in DESKTOP_NET_WM_STATES],
             )
             xwin.change_property(
                 atom("_NET_WM_DESKTOP"),
@@ -164,14 +161,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if not shutil.which("xprop"):
             return False
+        from wallora.video_sequence import DESKTOP_NET_WM_STATES
+
         wid = hex(xid)
         cmds = [
             ["xprop", "-id", wid, "-f", "_NET_WM_WINDOW_TYPE", "32a",
              "-set", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP"],
             ["xprop", "-id", wid, "-f", "_NET_WM_STATE", "32a",
              "-set", "_NET_WM_STATE",
-             "_NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, "
-             "_NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER"],
+             ", ".join(DESKTOP_NET_WM_STATES)],
         ]
         ok = True
         for cmd in cmds:

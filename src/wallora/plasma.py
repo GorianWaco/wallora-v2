@@ -40,14 +40,14 @@ _FILLMODE = {
 _PLUGIN_METADATA = """{
     "KPackageStructure": "Plasma/Wallpaper",
     "KPlugin": {
-        "Authors": [{"Name": "Wallora"}],
-        "Description": "Video wallpaper from Wallora",
-        "Description[pl]": "Animowana tapeta Wallory",
+        "Authors": [{"Name": "Wallora 3"}],
+        "Description": "Video wallpaper from Wallora 3",
+        "Description[pl]": "Animowana tapeta Wallory 3",
         "Icon": "preferences-desktop-wallpaper",
         "Id": "org.wallora.video",
         "License": "MIT",
-        "Name": "Wallora Video",
-        "Name[pl]": "Wallora — wideo",
+        "Name": "Wallora 3 Video",
+        "Name[pl]": "Wallora 3 — wideo",
         "Version": "1.0",
         "Website": "https://github.com/GorianWaco/wallora-v2"
     },
