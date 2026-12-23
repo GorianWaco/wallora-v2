@@ -22,6 +22,27 @@ PLAYLIST_NAME = "sequence.m3u"
 SOCKET_NAME = "mpv-sequence.sock"
 WINDOW_TITLE = "wallora-desktop-wallpaper"
 
+
+def nvidia_decode_available() -> bool:
+    """True when the NVIDIA decoder can be opened from this process."""
+    return Path("/dev/nvidia0").exists() or Path("/proc/driver/nvidia/version").exists()
+
+
+def gnome_desktop_output_args() -> list[str]:
+    """GPU output for the GNOME XWayland desktop window.
+
+    Default vo=gpu waits on a vsync that this desktop layer often never
+    delivers, so the picture crawls. ``display-desync`` keeps presenting.
+    ``hwdec=auto`` picks Vulkan for H.264 and then freezes on the first
+    frame, so NVIDIA uses NVDEC and other GPUs copy decoded frames.
+    """
+    args = ["--vo=gpu", "--video-sync=display-desync"]
+    if nvidia_decode_available():
+        args.append("--hwdec=nvdec")
+    else:
+        args.append("--hwdec=auto-copy")
+    return args
+
 # Mutter checks _NET_WM_STATE_BELOW before the window type. BELOW lifts the
 # window into the bottom layer, which is above the desktop layer where
 # Desktop Icons NG draws folders and files. The video then covers them.
@@ -177,8 +198,7 @@ def build_mpv_embed_args(
         f"--loop-playlist={loop_playlist}",
     ]
     if gnome:
-        # Same as the single-file player: Vulkan/gpu freezes H.264 on GNOME.
-        cmd.extend(["--vo=x11", "--hwdec=no"])
+        cmd.extend(gnome_desktop_output_args())
     else:
         cmd.extend(["--hwdec=auto", "--vo=gpu"])
     if mute:

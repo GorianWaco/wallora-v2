@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.3.3 — animowana tapeta idzie przez kartę graficzną
+
+### Zmienione
+- Na GNOME odtwarzacz pulpitu rysuje przez `--vo=gpu` i nie czeka na vsync tej warstwy. Na NVIDIA dekoduje NVDEC, na innych kartach `--hwdec=auto-copy`. H.264 nie dostaje już dekodera Vulkan, który zatrzymywał obraz na pierwszej klatce
+
 ## 3.3.2 — tapeta nie zasłania ikon pulpitu
 
 ### Naprawione

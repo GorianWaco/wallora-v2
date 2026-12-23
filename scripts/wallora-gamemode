@@ -1,0 +1,72 @@
+#!/bin/sh
+# Pause the animated wallpaper while GameMode is active, then restore it.
+# Uses --release-session so the saved wallpaper and login restore stay intact.
+
+set -eu
+
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/wallora"
+MARKER="$CACHE_DIR/paused-by-gamemode"
+LOG="$CACHE_DIR/gamemode.log"
+WALLORA="flatpak run org.wallora.Wallora"
+
+mkdir -p "$CACHE_DIR"
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
+}
+
+import_session_env() {
+    # gamemoded is a user service; DISPLAY is usually already present.
+    if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        return 0
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        # shellcheck disable=SC2046
+        eval "$(systemctl --user show-environment | grep -E '^(DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)=')"
+        export DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
+    fi
+}
+
+wallpaper_running() {
+    pgrep -f 'wallora-desktop-wallpaper' >/dev/null 2>&1 && return 0
+    pgrep -f 'wallora.animated --hold-desktop' >/dev/null 2>&1 && return 0
+    return 1
+}
+
+case "${1:-}" in
+    start)
+        import_session_env
+        if wallpaper_running; then
+            printf 'paused\n' >"$MARKER"
+            log "GameMode start: pausing animated wallpaper"
+            if $WALLORA --release-session >>"$LOG" 2>&1; then
+                log "GameMode start: wallpaper paused"
+            else
+                log "GameMode start: pause failed"
+                exit 1
+            fi
+        else
+            rm -f "$MARKER"
+            log "GameMode start: animated wallpaper was already off"
+        fi
+        ;;
+    end)
+        import_session_env
+        if [ -f "$MARKER" ]; then
+            rm -f "$MARKER"
+            log "GameMode end: restoring animated wallpaper"
+            if $WALLORA --restore-animated >>"$LOG" 2>&1; then
+                log "GameMode end: wallpaper restored"
+            else
+                log "GameMode end: restore failed"
+                exit 1
+            fi
+        else
+            log "GameMode end: nothing to restore"
+        fi
+        ;;
+    *)
+        echo "Usage: wallora-gamemode start|end" >&2
+        exit 2
+        ;;
+esac

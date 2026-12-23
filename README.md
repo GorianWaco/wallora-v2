@@ -159,7 +159,7 @@ W UI: **Import ze Steam (profil)** → filtr **Animowane 🎬** → ustaw.
 
 ### GNOME (animowana tapeta)
 
-Na GNOME Wayland natywne wideo w warstwie pulpitu nie jest wspierane przez Mutter. Wallora odpala player jako okno **X11 Desktop** (XWayland): pod innymi oknami, poza paskiem zadań, kliknięcia przechodzą na wierzch. Okno dostaje typ pulpitu zanim się pokaże, więc przy starcie nie miga zwykłe okno.
+Na GNOME Wayland natywne wideo w warstwie pulpitu nie jest wspierane przez Mutter. Wallora odpala player jako okno **X11 Desktop** (XWayland): pod innymi oknami, poza paskiem zadań, kliknięcia przechodzą na wierzch. Okno dostaje typ pulpitu zanim się pokaże, więc przy starcie nie miga zwykłe okno. Obraz rysuje karta graficzna (`vo=gpu`); na NVIDIA dekodowanie idzie przez NVDEC.
 
 Playlista złożona z samych filmów gra każdy plik raz i przechodzi do następnego w tym samym odtwarzaczu. Nie ma efektu zmiany tapety. Mieszana lista obrazów i filmów nadal używa interwału.
 

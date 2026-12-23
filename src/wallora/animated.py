@@ -27,7 +27,7 @@ from typing import Optional
 from gi.repository import GLib
 
 from wallora.utils import is_video_file, VIDEO_EXTENSIONS
-from wallora.video_sequence import HOLD_MARKER
+from wallora.video_sequence import HOLD_MARKER, gnome_desktop_output_args
 
 MPV_DESKTOP_TITLE = "wallora-desktop-wallpaper"
 MPV_X11_CLASS = "wallora-desktop"
@@ -1305,11 +1305,8 @@ class AnimatedWallpaperManager:
             "--stop-screensaver=no",
             "--keep-open=yes",
         ]
-        # NVIDIA + Vulkan/gpu + XWayland DESKTOP often paints one frozen
-        # frame for H.264 MP4 (WebM/VP9 still moved). Plain X11 output
-        # actually updates on the desktop layer.
         if self._is_gnome_session():
-            cmd.extend(["--vo=x11", "--hwdec=no"])
+            cmd.extend(gnome_desktop_output_args())
         else:
             cmd.extend(["--hwdec=auto", "--vo=gpu"])
         if mute:

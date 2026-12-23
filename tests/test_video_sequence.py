@@ -11,6 +11,7 @@ from wallora.video_sequence import (
     DESKTOP_NET_WM_STATES,
     build_mpv_embed_args,
     collect_playlist_paths,
+    gnome_desktop_output_args,
     mpv_ipc_request,
     order_paths,
     parse_mpv_ipc_response,
@@ -114,8 +115,16 @@ class IpcAndArgsTests(unittest.TestCase):
         self.assertIn("--loop-playlist=inf", cmd)
         self.assertIn("--playlist=/tmp/sequence.m3u", cmd)
         self.assertIn("--input-ipc-server=/tmp/mpv.sock", cmd)
-        self.assertIn("--vo=x11", cmd)
-        self.assertIn("--hwdec=no", cmd)
+        self.assertIn("--vo=gpu", cmd)
+        self.assertIn("--video-sync=display-desync", cmd)
+        self.assertTrue(
+            "--hwdec=nvdec" in cmd or "--hwdec=auto-copy" in cmd,
+            cmd,
+        )
+        self.assertEqual(
+            [flag for flag in cmd if flag.startswith("--vo=") or flag.startswith("--hwdec=") or flag.startswith("--video-sync=")],
+            gnome_desktop_output_args(),
+        )
         self.assertIn("--no-audio", cmd)
         self.assertIn("--keep-open=yes", cmd)
         self.assertNotIn("--force-window", joined)

@@ -57,6 +57,12 @@
     <category>GTK</category>
   </categories>
   <releases>
+    <release version="3.3.3" date="2026-12-23">
+      <description>
+        <p>On GNOME the animated wallpaper now draws on the graphics card. NVIDIA decoding stays on NVDEC so H.264 does not freeze on the first frame.</p>
+        <p xml:lang="pl">Na GNOME animowana tapeta rysuje się już na karcie graficznej. Na NVIDIA dekodowanie zostaje przy NVDEC, żeby H.264 nie zatrzymywał się na pierwszej klatce.</p>
+      </description>
+    </release>
     <release version="3.3.2" date="2026-12-01">
       <description>
         <p>The animated wallpaper no longer asks to stay above the desktop layer. On GNOME Wayland a small extension keeps that window under the desktop folders.</p>
